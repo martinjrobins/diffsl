@@ -26,23 +26,6 @@ pub use execution::module::{
 pub use execution::object::ObjectModule;
 
 #[cfg(feature = "inkwell-150")]
-extern crate inkwell_150 as inkwell;
-#[cfg(feature = "inkwell-160")]
-extern crate inkwell_160 as inkwell;
-#[cfg(feature = "inkwell-170")]
-extern crate inkwell_170 as inkwell;
-#[cfg(feature = "inkwell-181")]
-extern crate inkwell_181 as inkwell;
-#[cfg(feature = "inkwell-191")]
-extern crate inkwell_191 as inkwell;
-#[cfg(feature = "inkwell-201")]
-extern crate inkwell_201 as inkwell;
-#[cfg(feature = "inkwell-211")]
-extern crate inkwell_211 as inkwell;
-#[cfg(feature = "inkwell-221")]
-extern crate inkwell_221 as inkwell;
-
-#[cfg(feature = "inkwell-150")]
 extern crate llvm_sys_150 as llvm_sys;
 #[cfg(feature = "inkwell-160")]
 extern crate llvm_sys_160 as llvm_sys;

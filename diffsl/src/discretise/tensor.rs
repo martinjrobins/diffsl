@@ -240,8 +240,8 @@ impl fmt::Display for Tensor<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         if !self.indices.is_empty() {
             write!(f, "{}_", self.name)?;
-            for i in 0..self.indices.len() {
-                write!(f, "{}", self.indices[i])?;
+            for index in &self.indices {
+                write!(f, "{index}")?;
             }
         } else {
             write!(f, "{}", self.name)?;

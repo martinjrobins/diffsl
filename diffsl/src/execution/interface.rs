@@ -278,6 +278,84 @@ pub type SetInputsRevGradFunc<T> = unsafe extern "C" fn(
     ddata: *mut T,
     model_index: UIntType,
 );
+// Second-order functions. Enzyme forward mode is applied to a first-order function, so each
+// pointer arg of the first-order function is followed by its tangent (suffix `_t`).
+pub type RhsGradGradFunc<T> = unsafe extern "C" fn(
+    time: T,
+    u: *const T,
+    u_t: *const T,
+    du: *const T,
+    du_t: *const T,
+    data: *const T,
+    data_t: *mut T,
+    ddata: *mut T,
+    ddata_t: *mut T,
+    rr: *const T,
+    rr_t: *mut T,
+    drr: *mut T,
+    drr_t: *mut T,
+    thread_id: UIntType,
+    thread_dim: UIntType,
+);
+pub type RhsRevGradGradFunc<T> = unsafe extern "C" fn(
+    time: T,
+    u: *const T,
+    u_t: *const T,
+    du: *mut T,
+    du_t: *mut T,
+    data: *const T,
+    data_t: *mut T,
+    ddata: *mut T,
+    ddata_t: *mut T,
+    rr: *const T,
+    rr_t: *mut T,
+    drr: *mut T,
+    drr_t: *mut T,
+    thread_id: UIntType,
+    thread_dim: UIntType,
+);
+pub type RhsSensRevGradGradFunc<T> = unsafe extern "C" fn(
+    time: T,
+    u: *const T,
+    u_t: *const T,
+    data: *const T,
+    data_t: *mut T,
+    ddata: *mut T,
+    ddata_t: *mut T,
+    rr: *const T,
+    rr_t: *mut T,
+    drr: *mut T,
+    drr_t: *mut T,
+    thread_id: UIntType,
+    thread_dim: UIntType,
+);
+pub type CalcOutGradGradFunc<T> = RhsGradGradFunc<T>;
+pub type CalcOutRevGradGradFunc<T> = RhsRevGradGradFunc<T>;
+pub type CalcOutSensRevGradGradFunc<T> = RhsSensRevGradGradFunc<T>;
+pub type U0GradGradFunc<T> = unsafe extern "C" fn(
+    u: *const T,
+    u_t: *mut T,
+    du: *mut T,
+    du_t: *mut T,
+    data: *const T,
+    data_t: *mut T,
+    ddata: *mut T,
+    ddata_t: *mut T,
+    thread_id: UIntType,
+    thread_dim: UIntType,
+);
+pub type U0RevGradGradFunc<T> = unsafe extern "C" fn(
+    u: *const T,
+    u_t: *mut T,
+    du: *mut T,
+    du_t: *mut T,
+    data: *const T,
+    data_t: *mut T,
+    ddata: *mut T,
+    ddata_t: *mut T,
+    thread_id: UIntType,
+    thread_dim: UIntType,
+);
 pub type SetIdFunc<T> = unsafe extern "C" fn(id: *mut T);
 pub type GetTensorFunc<T> =
     unsafe extern "C" fn(data: *const T, tensor_data: *mut *mut T, tensor_size: *mut UIntType);
@@ -562,6 +640,92 @@ impl<T> JitSensRevGradFunctions<T> {
             reset_rgrad,
             rhs_rgrad,
             calc_out_rgrad,
+        })
+    }
+}
+
+pub(crate) struct JitGradGradFunctions<T> {
+    pub(crate) set_u0_grad_grad: U0GradGradFunc<T>,
+    pub(crate) rhs_grad_grad: RhsGradGradFunc<T>,
+    pub(crate) calc_out_grad_grad: CalcOutGradGradFunc<T>,
+}
+
+impl<T> JitGradGradFunctions<T> {
+    pub(crate) fn new(symbol_map: &HashMap<String, *const u8>) -> Result<Self> {
+        let required_symbols = ["set_u0_grad_grad", "rhs_grad_grad", "calc_out_grad_grad"];
+        for symbol in &required_symbols {
+            if !symbol_map.contains_key(*symbol) {
+                return Err(anyhow!("Missing required symbol: {}", symbol));
+            }
+        }
+        let set_u0_grad_grad = unsafe {
+            std::mem::transmute::<*const u8, U0GradGradFunc<T>>(symbol_map["set_u0_grad_grad"])
+        };
+        let rhs_grad_grad = unsafe {
+            std::mem::transmute::<*const u8, RhsGradGradFunc<T>>(symbol_map["rhs_grad_grad"])
+        };
+        let calc_out_grad_grad = unsafe {
+            std::mem::transmute::<*const u8, CalcOutGradGradFunc<T>>(
+                symbol_map["calc_out_grad_grad"],
+            )
+        };
+        Ok(Self {
+            set_u0_grad_grad,
+            rhs_grad_grad,
+            calc_out_grad_grad,
+        })
+    }
+}
+
+pub(crate) struct JitRevGradGradFunctions<T> {
+    pub(crate) set_u0_rgrad_grad: U0RevGradGradFunc<T>,
+    pub(crate) rhs_rgrad_grad: RhsRevGradGradFunc<T>,
+    pub(crate) rhs_srgrad_grad: RhsSensRevGradGradFunc<T>,
+    pub(crate) calc_out_rgrad_grad: CalcOutRevGradGradFunc<T>,
+    pub(crate) calc_out_srgrad_grad: CalcOutSensRevGradGradFunc<T>,
+}
+
+impl<T> JitRevGradGradFunctions<T> {
+    pub(crate) fn new(symbol_map: &HashMap<String, *const u8>) -> Result<Self> {
+        let required_symbols = [
+            "set_u0_rgrad_grad",
+            "rhs_rgrad_grad",
+            "rhs_srgrad_grad",
+            "calc_out_rgrad_grad",
+            "calc_out_srgrad_grad",
+        ];
+        for symbol in &required_symbols {
+            if !symbol_map.contains_key(*symbol) {
+                return Err(anyhow!("Missing required symbol: {}", symbol));
+            }
+        }
+        let set_u0_rgrad_grad = unsafe {
+            std::mem::transmute::<*const u8, U0RevGradGradFunc<T>>(symbol_map["set_u0_rgrad_grad"])
+        };
+        let rhs_rgrad_grad = unsafe {
+            std::mem::transmute::<*const u8, RhsRevGradGradFunc<T>>(symbol_map["rhs_rgrad_grad"])
+        };
+        let rhs_srgrad_grad = unsafe {
+            std::mem::transmute::<*const u8, RhsSensRevGradGradFunc<T>>(
+                symbol_map["rhs_srgrad_grad"],
+            )
+        };
+        let calc_out_rgrad_grad = unsafe {
+            std::mem::transmute::<*const u8, CalcOutRevGradGradFunc<T>>(
+                symbol_map["calc_out_rgrad_grad"],
+            )
+        };
+        let calc_out_srgrad_grad = unsafe {
+            std::mem::transmute::<*const u8, CalcOutSensRevGradGradFunc<T>>(
+                symbol_map["calc_out_srgrad_grad"],
+            )
+        };
+        Ok(Self {
+            set_u0_rgrad_grad,
+            rhs_rgrad_grad,
+            rhs_srgrad_grad,
+            calc_out_rgrad_grad,
+            calc_out_srgrad_grad,
         })
     }
 }

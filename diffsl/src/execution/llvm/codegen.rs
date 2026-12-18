@@ -390,6 +390,12 @@ impl CodegenModuleCompile for LlvmModule {
             ));
         }
 
+        if options.second_order && threaded {
+            return Err(anyhow!(
+                "second-order autodiff is not supported for multi-threaded models"
+            ));
+        }
+
         let constants_use_jit = options.constants_use_jit;
         let mut module = Self::new(
             triple,
@@ -438,7 +444,7 @@ impl CodegenModuleCompile for LlvmModule {
 
         module.pre_autodiff_optimisation()?;
 
-        module.codegen_mut().compile_gradient(
+        let set_u0_grad_fn = module.codegen_mut().compile_gradient(
             set_u0,
             &[
                 CompileGradientArgType::DupNoNeed,
@@ -516,7 +522,7 @@ impl CodegenModuleCompile for LlvmModule {
             "set_inputs_grad",
         )?;
 
-        module.codegen_mut().compile_gradient(
+        let set_u0_rgrad_fn = module.codegen_mut().compile_gradient(
             set_u0,
             &[
                 CompileGradientArgType::DupNoNeed,
@@ -673,7 +679,7 @@ impl CodegenModuleCompile for LlvmModule {
             CompileMode::ForwardSens,
             "calc_out_sgrad",
         )?;
-        module.codegen_mut().compile_gradient(
+        let calc_out_srgrad_fn = module.codegen_mut().compile_gradient(
             calc_out_full,
             &[
                 CompileGradientArgType::Const,
@@ -687,7 +693,7 @@ impl CodegenModuleCompile for LlvmModule {
             "calc_out_srgrad",
         )?;
 
-        module.codegen_mut().compile_gradient(
+        let rhs_srgrad_fn = module.codegen_mut().compile_gradient(
             rhs_full,
             &[
                 CompileGradientArgType::Const,
@@ -728,6 +734,189 @@ impl CodegenModuleCompile for LlvmModule {
             CompileMode::ReverseSens,
             "calc_stop_srgrad",
         )?;
+
+        if options.second_order {
+            // The non-full rhs and calc_out functions read the input-dependent tensors from
+            // data (set_u0 computes them), so their derivatives do not include the
+            // dependence of these tensors on the inputs. For second order, make first-order
+            // functions over the full functions, with both the state and the data active.
+            let rhs_full_grad_fn = module.codegen_mut().compile_gradient(
+                rhs_full,
+                &[
+                    CompileGradientArgType::Const,
+                    CompileGradientArgType::DupNoNeed,
+                    CompileGradientArgType::DupNoNeed,
+                    CompileGradientArgType::DupNoNeed,
+                    CompileGradientArgType::Const,
+                    CompileGradientArgType::Const,
+                ],
+                CompileMode::Forward,
+                "rhs_full_grad",
+            )?;
+            let calc_out_full_grad_fn = module.codegen_mut().compile_gradient(
+                calc_out_full,
+                &[
+                    CompileGradientArgType::Const,
+                    CompileGradientArgType::DupNoNeed,
+                    CompileGradientArgType::DupNoNeed,
+                    CompileGradientArgType::DupNoNeed,
+                    CompileGradientArgType::Const,
+                    CompileGradientArgType::Const,
+                ],
+                CompileMode::Forward,
+                "calc_out_full_grad",
+            )?;
+            let rhs_full_rgrad_fn = module.codegen_mut().compile_gradient(
+                rhs_full,
+                &[
+                    CompileGradientArgType::Const,
+                    CompileGradientArgType::DupNoNeed,
+                    CompileGradientArgType::DupNoNeed,
+                    CompileGradientArgType::DupNoNeed,
+                    CompileGradientArgType::Const,
+                    CompileGradientArgType::Const,
+                ],
+                CompileMode::Reverse,
+                "rhs_full_rgrad",
+            )?;
+            let calc_out_full_rgrad_fn = module.codegen_mut().compile_gradient(
+                calc_out_full,
+                &[
+                    CompileGradientArgType::Const,
+                    CompileGradientArgType::DupNoNeed,
+                    CompileGradientArgType::DupNoNeed,
+                    CompileGradientArgType::DupNoNeed,
+                    CompileGradientArgType::Const,
+                    CompileGradientArgType::Const,
+                ],
+                CompileMode::Reverse,
+                "calc_out_full_rgrad",
+            )?;
+
+            // Forward-over-forward and forward-over-reverse: apply enzyme forward mode to the
+            // first-order functions. All pointer args are `Dup`, so the first-order outputs
+            // are also written.
+            module.codegen_mut().compile_gradient(
+                rhs_full_grad_fn,
+                &[
+                    CompileGradientArgType::Const,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Const,
+                    CompileGradientArgType::Const,
+                ],
+                CompileMode::ForwardForward,
+                "rhs_grad_grad",
+            )?;
+            module.codegen_mut().compile_gradient(
+                calc_out_full_grad_fn,
+                &[
+                    CompileGradientArgType::Const,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Const,
+                    CompileGradientArgType::Const,
+                ],
+                CompileMode::ForwardForward,
+                "calc_out_grad_grad",
+            )?;
+            module.codegen_mut().compile_gradient(
+                set_u0_grad_fn,
+                &[
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Const,
+                    CompileGradientArgType::Const,
+                ],
+                CompileMode::ForwardForward,
+                "set_u0_grad_grad",
+            )?;
+            module.codegen_mut().compile_gradient(
+                rhs_full_rgrad_fn,
+                &[
+                    CompileGradientArgType::Const,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Const,
+                    CompileGradientArgType::Const,
+                ],
+                CompileMode::ReverseForward,
+                "rhs_rgrad_grad",
+            )?;
+            module.codegen_mut().compile_gradient(
+                calc_out_full_rgrad_fn,
+                &[
+                    CompileGradientArgType::Const,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Const,
+                    CompileGradientArgType::Const,
+                ],
+                CompileMode::ReverseForward,
+                "calc_out_rgrad_grad",
+            )?;
+            module.codegen_mut().compile_gradient(
+                rhs_srgrad_fn,
+                &[
+                    CompileGradientArgType::Const,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Const,
+                    CompileGradientArgType::Const,
+                ],
+                CompileMode::ReverseForward,
+                "rhs_srgrad_grad",
+            )?;
+            module.codegen_mut().compile_gradient(
+                calc_out_srgrad_fn,
+                &[
+                    CompileGradientArgType::Const,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Const,
+                    CompileGradientArgType::Const,
+                ],
+                CompileMode::ReverseForward,
+                "calc_out_srgrad_grad",
+            )?;
+            module.codegen_mut().compile_gradient(
+                set_u0_rgrad_fn,
+                &[
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Dup,
+                    CompileGradientArgType::Const,
+                    CompileGradientArgType::Const,
+                ],
+                CompileMode::ReverseForward,
+                "set_u0_rgrad_grad",
+            )?;
+        }
 
         module.post_autodiff_optimisation()?;
         Ok(module)
@@ -862,6 +1051,10 @@ pub enum CompileMode {
     ForwardSens,
     Reverse,
     ReverseSens,
+    /// forward mode applied to a forward-mode function (second order)
+    ForwardForward,
+    /// forward mode applied to a reverse-mode function (second order)
+    ReverseForward,
 }
 
 pub struct CodeGen<'ctx> {
@@ -4416,7 +4609,10 @@ impl<'ctx> CodeGen<'ctx> {
         let mut args_uncacheable = vec![0; arg_trees.len()];
 
         let enzyme_function = match mode {
-            CompileMode::Forward | CompileMode::ForwardSens => unsafe {
+            CompileMode::Forward
+            | CompileMode::ForwardSens
+            | CompileMode::ForwardForward
+            | CompileMode::ReverseForward => unsafe {
                 EnzymeCreateForwardDiff(
                     logic_ref, // Logic
                     std::ptr::null_mut(),

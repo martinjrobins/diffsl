@@ -332,6 +332,12 @@ pub type RhsSensRevGradGradFunc<T> = unsafe extern "C" fn(
 pub type CalcOutGradGradFunc<T> = RhsGradGradFunc<T>;
 pub type CalcOutRevGradGradFunc<T> = RhsRevGradGradFunc<T>;
 pub type CalcOutSensRevGradGradFunc<T> = RhsSensRevGradGradFunc<T>;
+pub type ResetGradGradFunc<T> = RhsGradGradFunc<T>;
+pub type ResetRevGradGradFunc<T> = RhsRevGradGradFunc<T>;
+pub type ResetSensRevGradGradFunc<T> = RhsSensRevGradGradFunc<T>;
+pub type CalcStopGradGradFunc<T> = RhsGradGradFunc<T>;
+pub type CalcStopRevGradGradFunc<T> = RhsRevGradGradFunc<T>;
+pub type CalcStopSensRevGradGradFunc<T> = RhsSensRevGradGradFunc<T>;
 pub type U0GradGradFunc<T> = unsafe extern "C" fn(
     u: *const T,
     u_t: *mut T,
@@ -648,11 +654,19 @@ pub(crate) struct JitGradGradFunctions<T> {
     pub(crate) set_u0_grad_grad: U0GradGradFunc<T>,
     pub(crate) rhs_grad_grad: RhsGradGradFunc<T>,
     pub(crate) calc_out_grad_grad: CalcOutGradGradFunc<T>,
+    pub(crate) reset_grad_grad: ResetGradGradFunc<T>,
+    pub(crate) calc_stop_grad_grad: CalcStopGradGradFunc<T>,
 }
 
 impl<T> JitGradGradFunctions<T> {
     pub(crate) fn new(symbol_map: &HashMap<String, *const u8>) -> Result<Self> {
-        let required_symbols = ["set_u0_grad_grad", "rhs_grad_grad", "calc_out_grad_grad"];
+        let required_symbols = [
+            "set_u0_grad_grad",
+            "rhs_grad_grad",
+            "calc_out_grad_grad",
+            "reset_grad_grad",
+            "calc_stop_grad_grad",
+        ];
         for symbol in &required_symbols {
             if !symbol_map.contains_key(*symbol) {
                 return Err(anyhow!("Missing required symbol: {}", symbol));
@@ -669,10 +683,20 @@ impl<T> JitGradGradFunctions<T> {
                 symbol_map["calc_out_grad_grad"],
             )
         };
+        let reset_grad_grad = unsafe {
+            std::mem::transmute::<*const u8, ResetGradGradFunc<T>>(symbol_map["reset_grad_grad"])
+        };
+        let calc_stop_grad_grad = unsafe {
+            std::mem::transmute::<*const u8, CalcStopGradGradFunc<T>>(
+                symbol_map["calc_stop_grad_grad"],
+            )
+        };
         Ok(Self {
             set_u0_grad_grad,
             rhs_grad_grad,
             calc_out_grad_grad,
+            reset_grad_grad,
+            calc_stop_grad_grad,
         })
     }
 }
@@ -683,6 +707,10 @@ pub(crate) struct JitRevGradGradFunctions<T> {
     pub(crate) rhs_srgrad_grad: RhsSensRevGradGradFunc<T>,
     pub(crate) calc_out_rgrad_grad: CalcOutRevGradGradFunc<T>,
     pub(crate) calc_out_srgrad_grad: CalcOutSensRevGradGradFunc<T>,
+    pub(crate) reset_rgrad_grad: ResetRevGradGradFunc<T>,
+    pub(crate) reset_srgrad_grad: ResetSensRevGradGradFunc<T>,
+    pub(crate) calc_stop_rgrad_grad: CalcStopRevGradGradFunc<T>,
+    pub(crate) calc_stop_srgrad_grad: CalcStopSensRevGradGradFunc<T>,
 }
 
 impl<T> JitRevGradGradFunctions<T> {
@@ -693,6 +721,10 @@ impl<T> JitRevGradGradFunctions<T> {
             "rhs_srgrad_grad",
             "calc_out_rgrad_grad",
             "calc_out_srgrad_grad",
+            "reset_rgrad_grad",
+            "reset_srgrad_grad",
+            "calc_stop_rgrad_grad",
+            "calc_stop_srgrad_grad",
         ];
         for symbol in &required_symbols {
             if !symbol_map.contains_key(*symbol) {
@@ -720,12 +752,36 @@ impl<T> JitRevGradGradFunctions<T> {
                 symbol_map["calc_out_srgrad_grad"],
             )
         };
+        let reset_rgrad_grad = unsafe {
+            std::mem::transmute::<*const u8, ResetRevGradGradFunc<T>>(
+                symbol_map["reset_rgrad_grad"],
+            )
+        };
+        let reset_srgrad_grad = unsafe {
+            std::mem::transmute::<*const u8, ResetSensRevGradGradFunc<T>>(
+                symbol_map["reset_srgrad_grad"],
+            )
+        };
+        let calc_stop_rgrad_grad = unsafe {
+            std::mem::transmute::<*const u8, CalcStopRevGradGradFunc<T>>(
+                symbol_map["calc_stop_rgrad_grad"],
+            )
+        };
+        let calc_stop_srgrad_grad = unsafe {
+            std::mem::transmute::<*const u8, CalcStopSensRevGradGradFunc<T>>(
+                symbol_map["calc_stop_srgrad_grad"],
+            )
+        };
         Ok(Self {
             set_u0_rgrad_grad,
             rhs_rgrad_grad,
             rhs_srgrad_grad,
             calc_out_rgrad_grad,
             calc_out_srgrad_grad,
+            reset_rgrad_grad,
+            reset_srgrad_grad,
+            calc_stop_rgrad_grad,
+            calc_stop_srgrad_grad,
         })
     }
 }

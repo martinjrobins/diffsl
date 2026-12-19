@@ -1534,6 +1534,344 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         });
     }
 
+    /// Forward-over-forward derivative of the reset function. The args are the same as for
+    /// [Self::rhs_grad_grad]. The first derivative in direction 1 is in `dreset` and the second
+    /// derivative is in `dreset_t`.
+    /// Returns at once if the reset output is empty.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reset_grad_grad(
+        &self,
+        t: T,
+        yy: &[T],
+        yy_t: &[T],
+        dyy: &[T],
+        dyy_t: &[T],
+        data: &[T],
+        data_t: &mut [T],
+        ddata: &mut [T],
+        ddata_t: &mut [T],
+        reset: &[T],
+        reset_t: &mut [T],
+        dreset: &mut [T],
+        dreset_t: &mut [T],
+    ) {
+        if dreset.is_empty() {
+            return;
+        }
+
+        self.check_state_len(yy, "yy");
+        self.check_state_len(yy_t, "yy_t");
+        self.check_state_len(dyy, "dyy");
+        self.check_state_len(dyy_t, "dyy_t");
+        self.check_data_len(data, "data");
+        self.check_data_len(data_t, "data_t");
+        self.check_data_len(ddata, "ddata");
+        self.check_data_len(ddata_t, "ddata_t");
+        self.check_state_len(reset, "reset");
+        self.check_state_len(reset_t, "reset_t");
+        self.check_state_len(dreset, "dreset");
+        self.check_state_len(dreset_t, "dreset_t");
+        let f = self.grad_grad_functions().reset_grad_grad;
+        self.with_threading(|i, dim| unsafe {
+            f(
+                t,
+                yy.as_ptr(),
+                yy_t.as_ptr(),
+                dyy.as_ptr(),
+                dyy_t.as_ptr(),
+                data.as_ptr(),
+                data_t.as_ptr() as *mut T,
+                ddata.as_ptr() as *mut T,
+                ddata_t.as_ptr() as *mut T,
+                reset.as_ptr(),
+                reset_t.as_ptr() as *mut T,
+                dreset.as_ptr() as *mut T,
+                dreset_t.as_ptr() as *mut T,
+                i,
+                dim,
+            )
+        });
+    }
+
+    /// Forward-over-reverse derivative of the reset function. The args are the same as for
+    /// [Self::rhs_rgrad_grad].
+    /// Returns at once if the reset output is empty.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reset_rgrad_grad(
+        &self,
+        t: T,
+        yy: &[T],
+        yy_t: &[T],
+        dyy: &mut [T],
+        dyy_t: &mut [T],
+        data: &[T],
+        data_t: &mut [T],
+        ddata: &mut [T],
+        ddata_t: &mut [T],
+        reset: &[T],
+        reset_t: &mut [T],
+        dreset: &mut [T],
+        dreset_t: &mut [T],
+    ) {
+        if dreset.is_empty() {
+            return;
+        }
+
+        self.check_state_len(yy, "yy");
+        self.check_state_len(yy_t, "yy_t");
+        self.check_state_len(dyy, "dyy");
+        self.check_state_len(dyy_t, "dyy_t");
+        self.check_data_len(data, "data");
+        self.check_data_len(data_t, "data_t");
+        self.check_data_len(ddata, "ddata");
+        self.check_data_len(ddata_t, "ddata_t");
+        self.check_state_len(reset, "reset");
+        self.check_state_len(reset_t, "reset_t");
+        self.check_state_len(dreset, "dreset");
+        self.check_state_len(dreset_t, "dreset_t");
+        let f = self.rev_grad_grad_functions().reset_rgrad_grad;
+        self.with_threading(|i, dim| unsafe {
+            f(
+                t,
+                yy.as_ptr(),
+                yy_t.as_ptr(),
+                dyy.as_ptr() as *mut T,
+                dyy_t.as_ptr() as *mut T,
+                data.as_ptr(),
+                data_t.as_ptr() as *mut T,
+                ddata.as_ptr() as *mut T,
+                ddata_t.as_ptr() as *mut T,
+                reset.as_ptr(),
+                reset_t.as_ptr() as *mut T,
+                dreset.as_ptr() as *mut T,
+                dreset_t.as_ptr() as *mut T,
+                i,
+                dim,
+            )
+        });
+    }
+
+    /// Forward-over-reverse derivative of [Self::reset_srgrad]. The args are the same as for
+    /// [Self::rhs_srgrad_grad].
+    /// Returns at once if the reset output is empty.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reset_srgrad_grad(
+        &self,
+        t: T,
+        yy: &[T],
+        yy_t: &[T],
+        data: &[T],
+        data_t: &mut [T],
+        ddata: &mut [T],
+        ddata_t: &mut [T],
+        reset: &[T],
+        reset_t: &mut [T],
+        dreset: &mut [T],
+        dreset_t: &mut [T],
+    ) {
+        if dreset.is_empty() {
+            return;
+        }
+
+        self.check_state_len(yy, "yy");
+        self.check_state_len(yy_t, "yy_t");
+        self.check_data_len(data, "data");
+        self.check_data_len(data_t, "data_t");
+        self.check_data_len(ddata, "ddata");
+        self.check_data_len(ddata_t, "ddata_t");
+        self.check_state_len(reset, "reset");
+        self.check_state_len(reset_t, "reset_t");
+        self.check_state_len(dreset, "dreset");
+        self.check_state_len(dreset_t, "dreset_t");
+        let f = self.rev_grad_grad_functions().reset_srgrad_grad;
+        self.with_threading(|i, dim| unsafe {
+            f(
+                t,
+                yy.as_ptr(),
+                yy_t.as_ptr(),
+                data.as_ptr(),
+                data_t.as_ptr() as *mut T,
+                ddata.as_ptr() as *mut T,
+                ddata_t.as_ptr() as *mut T,
+                reset.as_ptr(),
+                reset_t.as_ptr() as *mut T,
+                dreset.as_ptr() as *mut T,
+                dreset_t.as_ptr() as *mut T,
+                i,
+                dim,
+            )
+        });
+    }
+
+    /// Forward-over-forward derivative of the stop function. The args are the same as for
+    /// [Self::rhs_grad_grad]. The first derivative in direction 1 is in `dstop` and the second
+    /// derivative is in `dstop_t`.
+    /// Panics if the model has no stop function.
+    #[allow(clippy::too_many_arguments)]
+    pub fn calc_stop_grad_grad(
+        &self,
+        t: T,
+        yy: &[T],
+        yy_t: &[T],
+        dyy: &[T],
+        dyy_t: &[T],
+        data: &[T],
+        data_t: &mut [T],
+        ddata: &mut [T],
+        ddata_t: &mut [T],
+        stop: &[T],
+        stop_t: &mut [T],
+        dstop: &mut [T],
+        dstop_t: &mut [T],
+    ) {
+        if self.number_of_stop == 0 {
+            panic!("Model does not have a stop function");
+        }
+
+        self.check_state_len(yy, "yy");
+        self.check_state_len(yy_t, "yy_t");
+        self.check_state_len(dyy, "dyy");
+        self.check_state_len(dyy_t, "dyy_t");
+        self.check_data_len(data, "data");
+        self.check_data_len(data_t, "data_t");
+        self.check_data_len(ddata, "ddata");
+        self.check_data_len(ddata_t, "ddata_t");
+        self.check_stop_len(stop, "stop");
+        self.check_stop_len(stop_t, "stop_t");
+        self.check_stop_len(dstop, "dstop");
+        self.check_stop_len(dstop_t, "dstop_t");
+        let f = self.grad_grad_functions().calc_stop_grad_grad;
+        self.with_threading(|i, dim| unsafe {
+            f(
+                t,
+                yy.as_ptr(),
+                yy_t.as_ptr(),
+                dyy.as_ptr(),
+                dyy_t.as_ptr(),
+                data.as_ptr(),
+                data_t.as_ptr() as *mut T,
+                ddata.as_ptr() as *mut T,
+                ddata_t.as_ptr() as *mut T,
+                stop.as_ptr(),
+                stop_t.as_ptr() as *mut T,
+                dstop.as_ptr() as *mut T,
+                dstop_t.as_ptr() as *mut T,
+                i,
+                dim,
+            )
+        });
+    }
+
+    /// Forward-over-reverse derivative of the stop function. The args are the same as for
+    /// [Self::rhs_rgrad_grad].
+    /// Panics if the model has no stop function.
+    #[allow(clippy::too_many_arguments)]
+    pub fn calc_stop_rgrad_grad(
+        &self,
+        t: T,
+        yy: &[T],
+        yy_t: &[T],
+        dyy: &mut [T],
+        dyy_t: &mut [T],
+        data: &[T],
+        data_t: &mut [T],
+        ddata: &mut [T],
+        ddata_t: &mut [T],
+        stop: &[T],
+        stop_t: &mut [T],
+        dstop: &mut [T],
+        dstop_t: &mut [T],
+    ) {
+        if self.number_of_stop == 0 {
+            panic!("Model does not have a stop function");
+        }
+
+        self.check_state_len(yy, "yy");
+        self.check_state_len(yy_t, "yy_t");
+        self.check_state_len(dyy, "dyy");
+        self.check_state_len(dyy_t, "dyy_t");
+        self.check_data_len(data, "data");
+        self.check_data_len(data_t, "data_t");
+        self.check_data_len(ddata, "ddata");
+        self.check_data_len(ddata_t, "ddata_t");
+        self.check_stop_len(stop, "stop");
+        self.check_stop_len(stop_t, "stop_t");
+        self.check_stop_len(dstop, "dstop");
+        self.check_stop_len(dstop_t, "dstop_t");
+        let f = self.rev_grad_grad_functions().calc_stop_rgrad_grad;
+        self.with_threading(|i, dim| unsafe {
+            f(
+                t,
+                yy.as_ptr(),
+                yy_t.as_ptr(),
+                dyy.as_ptr() as *mut T,
+                dyy_t.as_ptr() as *mut T,
+                data.as_ptr(),
+                data_t.as_ptr() as *mut T,
+                ddata.as_ptr() as *mut T,
+                ddata_t.as_ptr() as *mut T,
+                stop.as_ptr(),
+                stop_t.as_ptr() as *mut T,
+                dstop.as_ptr() as *mut T,
+                dstop_t.as_ptr() as *mut T,
+                i,
+                dim,
+            )
+        });
+    }
+
+    /// Forward-over-reverse derivative of [Self::calc_stop_srgrad]. The args are the same as for
+    /// [Self::rhs_srgrad_grad].
+    /// Panics if the model has no stop function.
+    #[allow(clippy::too_many_arguments)]
+    pub fn calc_stop_srgrad_grad(
+        &self,
+        t: T,
+        yy: &[T],
+        yy_t: &[T],
+        data: &[T],
+        data_t: &mut [T],
+        ddata: &mut [T],
+        ddata_t: &mut [T],
+        stop: &[T],
+        stop_t: &mut [T],
+        dstop: &mut [T],
+        dstop_t: &mut [T],
+    ) {
+        if self.number_of_stop == 0 {
+            panic!("Model does not have a stop function");
+        }
+
+        self.check_state_len(yy, "yy");
+        self.check_state_len(yy_t, "yy_t");
+        self.check_data_len(data, "data");
+        self.check_data_len(data_t, "data_t");
+        self.check_data_len(ddata, "ddata");
+        self.check_data_len(ddata_t, "ddata_t");
+        self.check_stop_len(stop, "stop");
+        self.check_stop_len(stop_t, "stop_t");
+        self.check_stop_len(dstop, "dstop");
+        self.check_stop_len(dstop_t, "dstop_t");
+        let f = self.rev_grad_grad_functions().calc_stop_srgrad_grad;
+        self.with_threading(|i, dim| unsafe {
+            f(
+                t,
+                yy.as_ptr(),
+                yy_t.as_ptr(),
+                data.as_ptr(),
+                data_t.as_ptr() as *mut T,
+                ddata.as_ptr() as *mut T,
+                ddata_t.as_ptr() as *mut T,
+                stop.as_ptr(),
+                stop_t.as_ptr() as *mut T,
+                dstop.as_ptr() as *mut T,
+                dstop_t.as_ptr() as *mut T,
+                i,
+                dim,
+            )
+        });
+    }
+
     /// Forward-over-forward derivative of the initial state. Call [Self::set_inputs] on `data`
     /// first. Seed direction 1 in `ddata` and direction 2 in `data_t` (with
     /// [Self::set_inputs]), and set `ddata_t` to zero. The first derivative is in `dyy` and
@@ -4321,12 +4659,16 @@ mod tests {
         enum Target {
             Rhs,
             Out,
+            Reset,
+            Stop,
         }
 
         fn out_len(c: &C, target: Target) -> usize {
             match target {
                 Target::Rhs => c.number_of_states(),
                 Target::Out => c.number_of_outputs(),
+                Target::Reset => c.number_of_states(),
+                Target::Stop => c.number_of_stop,
             }
         }
 
@@ -4363,12 +4705,16 @@ mod tests {
             match target {
                 Target::Rhs => c.rhs_grad(T0, u, a_u, &data, &mut ddata, &rr, &mut drr_u),
                 Target::Out => c.calc_out_grad(T0, u, a_u, &data, &mut ddata, &rr, &mut drr_u),
+                Target::Reset => c.reset_grad(T0, u, a_u, &data, &mut ddata, &rr, &mut drr_u),
+                Target::Stop => c.calc_stop_grad(T0, u, a_u, &data, &mut ddata, &rr, &mut drr_u),
             }
             let mut drr_p = vec![0.0; n];
             let mut ddata = input_seed(c, a_p);
             match target {
                 Target::Rhs => c.rhs_sgrad(T0, u, &data, &mut ddata, &rr, &mut drr_p),
                 Target::Out => c.calc_out_sgrad(T0, u, &data, &mut ddata, &rr, &mut drr_p),
+                Target::Reset => c.reset_sgrad(T0, u, &data, &mut ddata, &rr, &mut drr_p),
+                Target::Stop => c.calc_stop_sgrad(T0, u, &data, &mut ddata, &rr, &mut drr_p),
             }
             drr_u.iter().zip(&drr_p).map(|(a, b)| a + b).collect()
         }
@@ -4382,6 +4728,8 @@ mod tests {
             match target {
                 Target::Rhs => c.rhs_srgrad(T0, u, &data, &mut ddata, &rr, &mut drr),
                 Target::Out => c.calc_out_srgrad(T0, u, &data, &mut ddata, &rr, &mut drr),
+                Target::Reset => c.reset_srgrad(T0, u, &data, &mut ddata, &rr, &mut drr),
+                Target::Stop => c.calc_stop_srgrad(T0, u, &data, &mut ddata, &rr, &mut drr),
             }
             input_adjoint(c, &ddata)
         }
@@ -4396,6 +4744,8 @@ mod tests {
             match target {
                 Target::Rhs => c.rhs_rgrad(T0, u, &mut du, &data, &mut ddata, &rr, &mut drr),
                 Target::Out => c.calc_out_rgrad(T0, u, &mut du, &data, &mut ddata, &rr, &mut drr),
+                Target::Reset => c.reset_rgrad(T0, u, &mut du, &data, &mut ddata, &rr, &mut drr),
+                Target::Stop => c.calc_stop_rgrad(T0, u, &mut du, &data, &mut ddata, &rr, &mut drr),
             }
             (du, srev(c, target, u, p, lam))
         }
@@ -4426,6 +4776,8 @@ mod tests {
             let f = match target {
                 Target::Rhs => C::rhs_grad_grad,
                 Target::Out => C::calc_out_grad_grad,
+                Target::Reset => C::reset_grad_grad,
+                Target::Stop => C::calc_stop_grad_grad,
             };
             f(
                 c,
@@ -4471,6 +4823,8 @@ mod tests {
             let f = match target {
                 Target::Rhs => C::rhs_rgrad_grad,
                 Target::Out => C::calc_out_rgrad_grad,
+                Target::Reset => C::reset_rgrad_grad,
+                Target::Stop => C::calc_stop_rgrad_grad,
             };
             f(
                 c,
@@ -4516,6 +4870,8 @@ mod tests {
             let f = match target {
                 Target::Rhs => C::rhs_srgrad_grad,
                 Target::Out => C::calc_out_srgrad_grad,
+                Target::Reset => C::reset_srgrad_grad,
+                Target::Stop => C::calc_stop_srgrad_grad,
             };
             f(
                 c,
@@ -4614,8 +4970,19 @@ mod tests {
             if c.number_of_outputs() > 0 {
                 targets.push(Target::Out);
             }
+            if c.has_reset() {
+                targets.push(Target::Reset);
+            }
+            if c.number_of_stop > 0 {
+                targets.push(Target::Stop);
+            }
             for target in targets {
-                let name = if target == Target::Rhs { "rhs" } else { "out" };
+                let name = match target {
+                    Target::Rhs => "rhs",
+                    Target::Out => "out",
+                    Target::Reset => "reset",
+                    Target::Stop => "stop",
+                };
                 let lam = direction(out_len(&c, target), 0.9);
 
                 // first-order reverse vs forward
@@ -4640,6 +5007,10 @@ mod tests {
                 assert_close(&first, &fwd(&c, target, u, p, &a_u, &a_p), name);
                 let expect = fd(|u, p| fwd(&c, target, u, p, &a_u, &a_p), u, p, &b_u, &b_p);
                 assert_close(&second, &expect, &format!("{name}_grad_grad"));
+
+                // symmetry: H[a, b] == H[b, a]
+                let (_, second_swap) = fwd_fwd(&c, target, u, p, &b_u, &b_p, &a_u, &a_p);
+                assert_close(&second_swap, &second, &format!("{name}_grad_grad swap"));
 
                 // forward-over-reverse vs finite differences of reverse
                 let ((du, dp), (du_t, dp_t)) = fwd_rev(&c, target, u, p, &lam, &b_u, &b_p);
@@ -4697,6 +5068,26 @@ mod tests {
         #[test]
         fn second_order_nonlinear_data() {
             second_order_check(NONLINEAR_DATA, &[0.7, -0.4], &[0.8, 1.3]);
+        }
+
+        // reset and stop functions, nonlinear in the state, the inputs and an
+        // input-dependent tensor
+        const RESET_STOP: &str = "
+            in_i { p1 = 0.5, p2 = 1.5 }
+            a { p1 * p2 * p2 }
+            u_i { x = 1, y = p1 }
+            F_i { -a * x * y, p2 * x - y }
+            reset_i { a * x * x * y, sin(p1 * y) + x }
+            stop_i { x * y - p2 * p2, exp(a * y) - 2 }
+            out_i { x * y }
+        ";
+
+        #[test]
+        fn second_order_reset_stop() {
+            let c = compile(RESET_STOP, true, CompilerMode::SingleThreaded).unwrap();
+            assert!(c.has_reset());
+            assert_eq!(c.number_of_stop, 2);
+            second_order_check(RESET_STOP, &[0.7, -0.4], &[0.8, 1.3]);
         }
 
         #[test]

@@ -446,68 +446,35 @@ impl CodegenModuleCompile for LlvmModule {
 
         let set_u0_grad_fn = module.codegen_mut().compile_gradient(
             set_u0,
-            &[
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::Const,
-                CompileGradientArgType::Const,
-            ],
+            U0_GRAD_ARGS,
             CompileMode::Forward,
             "set_u0_grad",
         )?;
 
         module.codegen_mut().compile_gradient(
             rhs,
-            &[
-                CompileGradientArgType::Const,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::Const,
-                CompileGradientArgType::Const,
-            ],
+            STATE_GRAD_ARGS,
             CompileMode::Forward,
             "rhs_grad",
         )?;
 
         module.codegen_mut().compile_gradient(
             reset,
-            &[
-                CompileGradientArgType::Const,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::Const,
-                CompileGradientArgType::Const,
-            ],
+            STATE_GRAD_ARGS,
             CompileMode::Forward,
             "reset_grad",
         )?;
 
         module.codegen_mut().compile_gradient(
             calc_stop,
-            &[
-                CompileGradientArgType::Const,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::Const,
-                CompileGradientArgType::Const,
-            ],
+            STATE_GRAD_ARGS,
             CompileMode::Forward,
             "calc_stop_grad",
         )?;
 
         module.codegen_mut().compile_gradient(
             calc_out,
-            &[
-                CompileGradientArgType::Const,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::Const,
-                CompileGradientArgType::Const,
-            ],
+            STATE_GRAD_ARGS,
             CompileMode::Forward,
             "calc_out_grad",
         )?;
@@ -524,79 +491,39 @@ impl CodegenModuleCompile for LlvmModule {
 
         let set_u0_rgrad_fn = module.codegen_mut().compile_gradient(
             set_u0,
-            &[
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::Const,
-                CompileGradientArgType::Const,
-            ],
+            U0_GRAD_ARGS,
             CompileMode::Reverse,
             "set_u0_rgrad",
         )?;
 
         module.codegen_mut().compile_gradient(
             mass,
-            &[
-                CompileGradientArgType::Const,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::Const,
-                CompileGradientArgType::Const,
-            ],
+            STATE_GRAD_ARGS,
             CompileMode::Reverse,
             "mass_rgrad",
         )?;
 
         module.codegen_mut().compile_gradient(
             rhs,
-            &[
-                CompileGradientArgType::Const,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::Const,
-                CompileGradientArgType::Const,
-            ],
+            STATE_GRAD_ARGS,
             CompileMode::Reverse,
             "rhs_rgrad",
         )?;
         module.codegen_mut().compile_gradient(
             reset,
-            &[
-                CompileGradientArgType::Const,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::Const,
-                CompileGradientArgType::Const,
-            ],
+            STATE_GRAD_ARGS,
             CompileMode::Reverse,
             "reset_rgrad",
         )?;
         module.codegen_mut().compile_gradient(
             calc_stop,
-            &[
-                CompileGradientArgType::Const,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::Const,
-                CompileGradientArgType::Const,
-            ],
+            STATE_GRAD_ARGS,
             CompileMode::Reverse,
             "calc_stop_rgrad",
         )?;
         module.codegen_mut().compile_gradient(
             calc_out,
-            &[
-                CompileGradientArgType::Const,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::Const,
-                CompileGradientArgType::Const,
-            ],
+            STATE_GRAD_ARGS,
             CompileMode::Reverse,
             "calc_out_rgrad",
         )?;
@@ -614,123 +541,62 @@ impl CodegenModuleCompile for LlvmModule {
 
         module.codegen_mut().compile_gradient(
             rhs_full,
-            &[
-                CompileGradientArgType::Const,
-                CompileGradientArgType::Const,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::Const,
-                CompileGradientArgType::Const,
-            ],
+            SENS_GRAD_ARGS,
             CompileMode::ForwardSens,
             "rhs_sgrad",
         )?;
 
         module.codegen_mut().compile_gradient(
             reset_full,
-            &[
-                CompileGradientArgType::Const,
-                CompileGradientArgType::Const,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::Const,
-                CompileGradientArgType::Const,
-            ],
+            SENS_GRAD_ARGS,
             CompileMode::ForwardSens,
             "reset_sgrad",
         )?;
 
         module.codegen_mut().compile_gradient(
             calc_stop_full,
-            &[
-                CompileGradientArgType::Const,
-                CompileGradientArgType::Const,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::Const,
-                CompileGradientArgType::Const,
-            ],
+            SENS_GRAD_ARGS,
             CompileMode::ForwardSens,
             "calc_stop_sgrad",
         )?;
 
         module.codegen_mut().compile_gradient(
             set_u0,
-            &[
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::Const,
-                CompileGradientArgType::Const,
-            ],
+            U0_GRAD_ARGS,
             CompileMode::ForwardSens,
             "set_u0_sgrad",
         )?;
 
         module.codegen_mut().compile_gradient(
             calc_out_full,
-            &[
-                CompileGradientArgType::Const,
-                CompileGradientArgType::Const,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::Const,
-                CompileGradientArgType::Const,
-            ],
+            SENS_GRAD_ARGS,
             CompileMode::ForwardSens,
             "calc_out_sgrad",
         )?;
         let calc_out_srgrad_fn = module.codegen_mut().compile_gradient(
             calc_out_full,
-            &[
-                CompileGradientArgType::Const,
-                CompileGradientArgType::Const,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::Const,
-                CompileGradientArgType::Const,
-            ],
+            SENS_GRAD_ARGS,
             CompileMode::ReverseSens,
             "calc_out_srgrad",
         )?;
 
         let rhs_srgrad_fn = module.codegen_mut().compile_gradient(
             rhs_full,
-            &[
-                CompileGradientArgType::Const,
-                CompileGradientArgType::Const,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::Const,
-                CompileGradientArgType::Const,
-            ],
+            SENS_GRAD_ARGS,
             CompileMode::ReverseSens,
             "rhs_srgrad",
         )?;
 
         let reset_srgrad_fn = module.codegen_mut().compile_gradient(
             reset_full,
-            &[
-                CompileGradientArgType::Const,
-                CompileGradientArgType::Const,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::Const,
-                CompileGradientArgType::Const,
-            ],
+            SENS_GRAD_ARGS,
             CompileMode::ReverseSens,
             "reset_srgrad",
         )?;
 
         let calc_stop_srgrad_fn = module.codegen_mut().compile_gradient(
             calc_stop_full,
-            &[
-                CompileGradientArgType::Const,
-                CompileGradientArgType::Const,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::DupNoNeed,
-                CompileGradientArgType::Const,
-                CompileGradientArgType::Const,
-            ],
+            SENS_GRAD_ARGS,
             CompileMode::ReverseSens,
             "calc_stop_srgrad",
         )?;
@@ -742,53 +608,25 @@ impl CodegenModuleCompile for LlvmModule {
             // functions over the full functions, with both the state and the data active.
             let rhs_full_grad_fn = module.codegen_mut().compile_gradient(
                 rhs_full,
-                &[
-                    CompileGradientArgType::Const,
-                    CompileGradientArgType::DupNoNeed,
-                    CompileGradientArgType::DupNoNeed,
-                    CompileGradientArgType::DupNoNeed,
-                    CompileGradientArgType::Const,
-                    CompileGradientArgType::Const,
-                ],
+                STATE_GRAD_ARGS,
                 CompileMode::Forward,
                 "rhs_full_grad",
             )?;
             let calc_out_full_grad_fn = module.codegen_mut().compile_gradient(
                 calc_out_full,
-                &[
-                    CompileGradientArgType::Const,
-                    CompileGradientArgType::DupNoNeed,
-                    CompileGradientArgType::DupNoNeed,
-                    CompileGradientArgType::DupNoNeed,
-                    CompileGradientArgType::Const,
-                    CompileGradientArgType::Const,
-                ],
+                STATE_GRAD_ARGS,
                 CompileMode::Forward,
                 "calc_out_full_grad",
             )?;
             let rhs_full_rgrad_fn = module.codegen_mut().compile_gradient(
                 rhs_full,
-                &[
-                    CompileGradientArgType::Const,
-                    CompileGradientArgType::DupNoNeed,
-                    CompileGradientArgType::DupNoNeed,
-                    CompileGradientArgType::DupNoNeed,
-                    CompileGradientArgType::Const,
-                    CompileGradientArgType::Const,
-                ],
+                STATE_GRAD_ARGS,
                 CompileMode::Reverse,
                 "rhs_full_rgrad",
             )?;
             let calc_out_full_rgrad_fn = module.codegen_mut().compile_gradient(
                 calc_out_full,
-                &[
-                    CompileGradientArgType::Const,
-                    CompileGradientArgType::DupNoNeed,
-                    CompileGradientArgType::DupNoNeed,
-                    CompileGradientArgType::DupNoNeed,
-                    CompileGradientArgType::Const,
-                    CompileGradientArgType::Const,
-                ],
+                STATE_GRAD_ARGS,
                 CompileMode::Reverse,
                 "calc_out_full_rgrad",
             )?;
@@ -921,53 +759,25 @@ impl CodegenModuleCompile for LlvmModule {
             // as the rhs.
             let reset_full_grad_fn = module.codegen_mut().compile_gradient(
                 reset_full,
-                &[
-                    CompileGradientArgType::Const,
-                    CompileGradientArgType::DupNoNeed,
-                    CompileGradientArgType::DupNoNeed,
-                    CompileGradientArgType::DupNoNeed,
-                    CompileGradientArgType::Const,
-                    CompileGradientArgType::Const,
-                ],
+                STATE_GRAD_ARGS,
                 CompileMode::Forward,
                 "reset_full_grad",
             )?;
             let reset_full_rgrad_fn = module.codegen_mut().compile_gradient(
                 reset_full,
-                &[
-                    CompileGradientArgType::Const,
-                    CompileGradientArgType::DupNoNeed,
-                    CompileGradientArgType::DupNoNeed,
-                    CompileGradientArgType::DupNoNeed,
-                    CompileGradientArgType::Const,
-                    CompileGradientArgType::Const,
-                ],
+                STATE_GRAD_ARGS,
                 CompileMode::Reverse,
                 "reset_full_rgrad",
             )?;
             let calc_stop_full_grad_fn = module.codegen_mut().compile_gradient(
                 calc_stop_full,
-                &[
-                    CompileGradientArgType::Const,
-                    CompileGradientArgType::DupNoNeed,
-                    CompileGradientArgType::DupNoNeed,
-                    CompileGradientArgType::DupNoNeed,
-                    CompileGradientArgType::Const,
-                    CompileGradientArgType::Const,
-                ],
+                STATE_GRAD_ARGS,
                 CompileMode::Forward,
                 "calc_stop_full_grad",
             )?;
             let calc_stop_full_rgrad_fn = module.codegen_mut().compile_gradient(
                 calc_stop_full,
-                &[
-                    CompileGradientArgType::Const,
-                    CompileGradientArgType::DupNoNeed,
-                    CompileGradientArgType::DupNoNeed,
-                    CompileGradientArgType::DupNoNeed,
-                    CompileGradientArgType::Const,
-                    CompileGradientArgType::Const,
-                ],
+                STATE_GRAD_ARGS,
                 CompileMode::Reverse,
                 "calc_stop_full_rgrad",
             )?;
@@ -1194,6 +1004,40 @@ pub enum CompileGradientArgType {
     Dup,
     DupNoNeed,
 }
+
+/// Args of the first-order derivatives of `(t, u, data, result, thread_id, thread_dim)` functions,
+/// with the state and `data` active.
+///
+/// `data` is `Dup` in all functions that store tensors in `data` and can load them again (for
+/// example with the index `N`, or in a different loop). For a `DupNoNeed` arg, enzyme removes the
+/// primal stores. Then the first-order functions would read old values, and the second-order
+/// functions would lose the tangents of these tensors.
+const STATE_GRAD_ARGS: &[CompileGradientArgType] = &[
+    CompileGradientArgType::Const,
+    CompileGradientArgType::DupNoNeed,
+    CompileGradientArgType::Dup,
+    CompileGradientArgType::DupNoNeed,
+    CompileGradientArgType::Const,
+    CompileGradientArgType::Const,
+];
+
+/// The same as [STATE_GRAD_ARGS], with only `data` active.
+const SENS_GRAD_ARGS: &[CompileGradientArgType] = &[
+    CompileGradientArgType::Const,
+    CompileGradientArgType::Const,
+    CompileGradientArgType::Dup,
+    CompileGradientArgType::DupNoNeed,
+    CompileGradientArgType::Const,
+    CompileGradientArgType::Const,
+];
+
+/// The same as [STATE_GRAD_ARGS], for `set_u0(u, data, thread_id, thread_dim)`.
+const U0_GRAD_ARGS: &[CompileGradientArgType] = &[
+    CompileGradientArgType::DupNoNeed,
+    CompileGradientArgType::Dup,
+    CompileGradientArgType::Const,
+    CompileGradientArgType::Const,
+];
 
 pub enum CompileMode {
     Forward,

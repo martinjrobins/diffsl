@@ -15,6 +15,21 @@ use anyhow::{anyhow, Result};
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use uid::Id;
 
+/// Compiled functions of a model, and their derivatives.
+///
+/// All functions store the computed tensors of the model in the `data` arg. When the inputs or the
+/// model index change, call [Compiler::set_inputs] and then [Compiler::set_u0] on `data`:
+/// [Compiler::set_u0] computes the tensors that depend only on the inputs. No other primal call is
+/// necessary before a derivative function: it computes the tensors that depend on the time and the
+/// state again, and writes them to `data`.
+///
+/// The `*_grad` and `*_rgrad` functions do not differentiate the tensors that depend only on the
+/// inputs. For a derivative in the inputs, use the `*_sgrad` and `*_srgrad` functions, or:
+/// - forward: seed `ddata` with [Compiler::set_inputs], and call [Compiler::set_u0_grad] on it
+///   before the `*_grad` function
+/// - reverse: call [Compiler::set_u0_rgrad] on `ddata` after the `*_rgrad` function
+///
+/// The second-order functions include these tensors, and need only [Compiler::set_inputs].
 pub struct Compiler<M: CodegenModule, T: Scalar> {
     jit_functions: JitFunctions<T>,
     jit_grad_functions: JitGradFunctions<T>,
@@ -392,7 +407,8 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         });
     }
 
-    pub fn set_u0_sgrad(&self, yy: &[T], dyy: &mut [T], data: &[T], ddata: &mut [T]) {
+    /// Writes the computed tensors to `data`, see [Compiler].
+    pub fn set_u0_sgrad(&self, yy: &[T], dyy: &mut [T], data: &mut [T], ddata: &mut [T]) {
         self.check_state_len(yy, "yy");
         self.check_state_len(dyy, "dyy");
         self.check_data_len(data, "data");
@@ -405,7 +421,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
                 .set_u0_sgrad)(
                 yy.as_ptr(),
                 dyy.as_ptr() as *mut T,
-                data.as_ptr(),
+                data.as_ptr() as *mut T,
                 ddata.as_ptr() as *mut T,
                 i,
                 dim,
@@ -413,7 +429,8 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         });
     }
 
-    pub fn set_u0_rgrad(&self, yy: &[T], dyy: &mut [T], data: &[T], ddata: &mut [T]) {
+    /// Writes the computed tensors to `data`, see [Compiler].
+    pub fn set_u0_rgrad(&self, yy: &[T], dyy: &mut [T], data: &mut [T], ddata: &mut [T]) {
         self.check_state_len(yy, "yy");
         self.check_state_len(dyy, "dyy");
         self.check_data_len(data, "data");
@@ -426,7 +443,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
                 .set_u0_rgrad)(
                 yy.as_ptr(),
                 dyy.as_ptr() as *mut T,
-                data.as_ptr(),
+                data.as_ptr() as *mut T,
                 ddata.as_ptr() as *mut T,
                 i,
                 dim,
@@ -434,7 +451,8 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         });
     }
 
-    pub fn set_u0_grad(&self, yy: &[T], dyy: &mut [T], data: &[T], ddata: &mut [T]) {
+    /// Writes the computed tensors to `data`, see [Compiler].
+    pub fn set_u0_grad(&self, yy: &[T], dyy: &mut [T], data: &mut [T], ddata: &mut [T]) {
         self.check_state_len(yy, "yy");
         self.check_state_len(dyy, "dyy");
         self.check_data_len(data, "data");
@@ -444,7 +462,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
                 (self.jit_grad_functions.set_u0_grad)(
                     yy.as_ptr(),
                     dyy.as_ptr() as *mut T,
-                    data.as_ptr(),
+                    data.as_ptr() as *mut T,
                     ddata.as_ptr() as *mut T,
                     i,
                     dim,
@@ -472,13 +490,14 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         });
     }
 
+    /// Writes the computed tensors to `data`, see [Compiler].
     #[allow(clippy::too_many_arguments)]
     pub fn calc_stop_grad(
         &self,
         t: T,
         yy: &[T],
         dyy: &[T],
-        data: &[T],
+        data: &mut [T],
         ddata: &mut [T],
         stop: &[T],
         dstop: &mut [T],
@@ -497,7 +516,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
                 t,
                 yy.as_ptr(),
                 dyy.as_ptr(),
-                data.as_ptr(),
+                data.as_ptr() as *mut T,
                 ddata.as_ptr() as *mut T,
                 stop.as_ptr(),
                 dstop.as_ptr() as *mut T,
@@ -507,13 +526,14 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         });
     }
 
+    /// Writes the computed tensors to `data`, see [Compiler].
     #[allow(clippy::too_many_arguments)]
     pub fn calc_stop_rgrad(
         &self,
         t: T,
         yy: &[T],
         dyy: &mut [T],
-        data: &[T],
+        data: &mut [T],
         ddata: &mut [T],
         stop: &[T],
         dstop: &mut [T],
@@ -536,7 +556,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
                 t,
                 yy.as_ptr(),
                 dyy.as_ptr() as *mut T,
-                data.as_ptr(),
+                data.as_ptr() as *mut T,
                 ddata.as_ptr() as *mut T,
                 stop.as_ptr(),
                 dstop.as_ptr() as *mut T,
@@ -546,11 +566,12 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         });
     }
 
+    /// Writes the computed tensors to `data`, see [Compiler].
     pub fn calc_stop_sgrad(
         &self,
         t: T,
         yy: &[T],
-        data: &[T],
+        data: &mut [T],
         ddata: &mut [T],
         stop: &[T],
         dstop: &mut [T],
@@ -571,7 +592,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
                 .stop_sgrad)(
                 t,
                 yy.as_ptr(),
-                data.as_ptr(),
+                data.as_ptr() as *mut T,
                 ddata.as_ptr() as *mut T,
                 stop.as_ptr(),
                 dstop.as_ptr() as *mut T,
@@ -581,11 +602,12 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         });
     }
 
+    /// Writes the computed tensors to `data`, see [Compiler].
     pub fn calc_stop_srgrad(
         &self,
         t: T,
         yy: &[T],
-        data: &[T],
+        data: &mut [T],
         ddata: &mut [T],
         stop: &[T],
         dstop: &mut [T],
@@ -606,7 +628,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
                 .stop_rgrad)(
                 t,
                 yy.as_ptr(),
-                data.as_ptr(),
+                data.as_ptr() as *mut T,
                 ddata.as_ptr() as *mut T,
                 stop.as_ptr(),
                 dstop.as_ptr() as *mut T,
@@ -636,13 +658,14 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         });
     }
 
+    /// Writes the computed tensors to `data`, see [Compiler].
     #[allow(clippy::too_many_arguments)]
     pub fn reset_grad(
         &self,
         t: T,
         yy: &[T],
         dyy: &[T],
-        data: &[T],
+        data: &mut [T],
         ddata: &mut [T],
         reset: &[T],
         dreset: &mut [T],
@@ -662,7 +685,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
                 t,
                 yy.as_ptr(),
                 dyy.as_ptr(),
-                data.as_ptr(),
+                data.as_ptr() as *mut T,
                 ddata.as_ptr() as *mut T,
                 reset.as_ptr(),
                 dreset.as_ptr() as *mut T,
@@ -672,13 +695,14 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         });
     }
 
+    /// Writes the computed tensors to `data`, see [Compiler].
     #[allow(clippy::too_many_arguments)]
     pub fn reset_rgrad(
         &self,
         t: T,
         yy: &[T],
         dyy: &mut [T],
-        data: &[T],
+        data: &mut [T],
         ddata: &mut [T],
         reset: &[T],
         dreset: &mut [T],
@@ -702,7 +726,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
                 t,
                 yy.as_ptr(),
                 dyy.as_ptr() as *mut T,
-                data.as_ptr(),
+                data.as_ptr() as *mut T,
                 ddata.as_ptr() as *mut T,
                 reset.as_ptr(),
                 dreset.as_ptr() as *mut T,
@@ -712,11 +736,12 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         });
     }
 
+    /// Writes the computed tensors to `data`, see [Compiler].
     pub fn reset_sgrad(
         &self,
         t: T,
         yy: &[T],
-        data: &[T],
+        data: &mut [T],
         ddata: &mut [T],
         reset: &[T],
         dreset: &mut [T],
@@ -738,7 +763,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
                 .reset_sgrad)(
                 t,
                 yy.as_ptr(),
-                data.as_ptr(),
+                data.as_ptr() as *mut T,
                 ddata.as_ptr() as *mut T,
                 reset.as_ptr(),
                 dreset.as_ptr() as *mut T,
@@ -748,11 +773,12 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         });
     }
 
+    /// Writes the computed tensors to `data`, see [Compiler].
     pub fn reset_srgrad(
         &self,
         t: T,
         yy: &[T],
-        data: &[T],
+        data: &mut [T],
         ddata: &mut [T],
         reset: &[T],
         dreset: &mut [T],
@@ -774,7 +800,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
                 .reset_rgrad)(
                 t,
                 yy.as_ptr(),
-                data.as_ptr(),
+                data.as_ptr() as *mut T,
                 ddata.as_ptr() as *mut T,
                 reset.as_ptr(),
                 dreset.as_ptr() as *mut T,
@@ -835,13 +861,14 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         vec![T::zero(); self.data_len()]
     }
 
+    /// Writes the computed tensors to `data`, see [Compiler].
     #[allow(clippy::too_many_arguments)]
     pub fn rhs_grad(
         &self,
         t: T,
         yy: &[T],
         dyy: &[T],
-        data: &[T],
+        data: &mut [T],
         ddata: &mut [T],
         rr: &[T],
         drr: &mut [T],
@@ -857,7 +884,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
                 t,
                 yy.as_ptr(),
                 dyy.as_ptr(),
-                data.as_ptr(),
+                data.as_ptr() as *mut T,
                 ddata.as_ptr() as *mut T,
                 rr.as_ptr(),
                 drr.as_ptr() as *mut T,
@@ -867,13 +894,14 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         });
     }
 
+    /// Writes the computed tensors to `data`, see [Compiler].
     #[allow(clippy::too_many_arguments)]
     pub fn rhs_rgrad(
         &self,
         t: T,
         yy: &[T],
         dyy: &mut [T],
-        data: &[T],
+        data: &mut [T],
         ddata: &mut [T],
         rr: &[T],
         drr: &mut [T],
@@ -893,7 +921,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
                 t,
                 yy.as_ptr(),
                 dyy.as_ptr() as *mut T,
-                data.as_ptr(),
+                data.as_ptr() as *mut T,
                 ddata.as_ptr() as *mut T,
                 rr.as_ptr(),
                 drr.as_ptr() as *mut T,
@@ -903,11 +931,15 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         });
     }
 
-    pub fn mass_rgrad(&self, t: T, dv: &mut [T], data: &[T], ddata: &mut [T], dmv: &mut [T]) {
+    /// Writes the computed tensors to `data`, see [Compiler].
+    pub fn mass_rgrad(&self, t: T, dv: &mut [T], data: &mut [T], ddata: &mut [T], dmv: &mut [T]) {
         self.check_state_len(dv, "dv");
         self.check_state_len(dmv, "dmv");
         self.check_data_len(data, "data");
         self.check_data_len(ddata, "ddata");
+        // the function computes the tensors that depend on the primal `v`, so the pointer must be
+        // valid. The mass function is linear, so the value has no effect on the result.
+        let v = vec![T::zero(); self.number_of_states];
         self.with_threading(|i, dim| unsafe {
             (self
                 .jit_grad_r_functions
@@ -915,10 +947,11 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
                 .expect("module does not support reverse autograd")
                 .mass_rgrad)(
                 t,
-                std::ptr::null(),
+                v.as_ptr(),
                 dv.as_ptr() as *mut T,
-                data.as_ptr(),
+                data.as_ptr() as *mut T,
                 ddata.as_ptr() as *mut T,
+                // not read: the result arg is `DupNoNeed`
                 std::ptr::null(),
                 dmv.as_ptr() as *mut T,
                 i,
@@ -927,7 +960,16 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         });
     }
 
-    pub fn rhs_sgrad(&self, t: T, yy: &[T], data: &[T], ddata: &mut [T], rr: &[T], drr: &mut [T]) {
+    /// Writes the computed tensors to `data`, see [Compiler].
+    pub fn rhs_sgrad(
+        &self,
+        t: T,
+        yy: &[T],
+        data: &mut [T],
+        ddata: &mut [T],
+        rr: &[T],
+        drr: &mut [T],
+    ) {
         self.check_state_len(yy, "yy");
         self.check_state_len(rr, "rr");
         self.check_state_len(drr, "drr");
@@ -941,7 +983,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
                 .rhs_sgrad)(
                 t,
                 yy.as_ptr(),
-                data.as_ptr(),
+                data.as_ptr() as *mut T,
                 ddata.as_ptr() as *mut T,
                 rr.as_ptr(),
                 drr.as_ptr() as *mut T,
@@ -951,7 +993,16 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         });
     }
 
-    pub fn rhs_srgrad(&self, t: T, yy: &[T], data: &[T], ddata: &mut [T], rr: &[T], drr: &mut [T]) {
+    /// Writes the computed tensors to `data`, see [Compiler].
+    pub fn rhs_srgrad(
+        &self,
+        t: T,
+        yy: &[T],
+        data: &mut [T],
+        ddata: &mut [T],
+        rr: &[T],
+        drr: &mut [T],
+    ) {
         self.check_state_len(yy, "yy");
         self.check_state_len(rr, "rr");
         self.check_state_len(drr, "drr");
@@ -965,7 +1016,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
                 .rhs_rgrad)(
                 t,
                 yy.as_ptr(),
-                data.as_ptr(),
+                data.as_ptr() as *mut T,
                 ddata.as_ptr() as *mut T,
                 rr.as_ptr(),
                 drr.as_ptr() as *mut T,
@@ -991,13 +1042,14 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         });
     }
 
+    /// Writes the computed tensors to `data`, see [Compiler].
     #[allow(clippy::too_many_arguments)]
     pub fn calc_out_grad(
         &self,
         t: T,
         yy: &[T],
         dyy: &[T],
-        data: &[T],
+        data: &mut [T],
         ddata: &mut [T],
         out: &[T],
         dout: &mut [T],
@@ -1013,7 +1065,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
                 t,
                 yy.as_ptr(),
                 dyy.as_ptr(),
-                data.as_ptr(),
+                data.as_ptr() as *mut T,
                 ddata.as_ptr() as *mut T,
                 out.as_ptr(),
                 dout.as_ptr() as *mut T,
@@ -1023,13 +1075,14 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         });
     }
 
+    /// Writes the computed tensors to `data`, see [Compiler].
     #[allow(clippy::too_many_arguments)]
     pub fn calc_out_rgrad(
         &self,
         t: T,
         yy: &[T],
         dyy: &mut [T],
-        data: &[T],
+        data: &mut [T],
         ddata: &mut [T],
         out: &[T],
         dout: &mut [T],
@@ -1049,7 +1102,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
                 t,
                 yy.as_ptr(),
                 dyy.as_ptr() as *mut T,
-                data.as_ptr(),
+                data.as_ptr() as *mut T,
                 ddata.as_ptr() as *mut T,
                 out.as_ptr(),
                 dout.as_ptr() as *mut T,
@@ -1059,11 +1112,12 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         });
     }
 
+    /// Writes the computed tensors to `data`, see [Compiler].
     pub fn calc_out_sgrad(
         &self,
         t: T,
         yy: &[T],
-        data: &[T],
+        data: &mut [T],
         ddata: &mut [T],
         out: &[T],
         dout: &mut [T],
@@ -1081,7 +1135,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
                 .calc_out_sgrad)(
                 t,
                 yy.as_ptr(),
-                data.as_ptr(),
+                data.as_ptr() as *mut T,
                 ddata.as_ptr() as *mut T,
                 out.as_ptr(),
                 dout.as_ptr() as *mut T,
@@ -1091,11 +1145,12 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         });
     }
 
+    /// Writes the computed tensors to `data`, see [Compiler].
     pub fn calc_out_srgrad(
         &self,
         t: T,
         yy: &[T],
-        data: &[T],
+        data: &mut [T],
         ddata: &mut [T],
         out: &[T],
         dout: &mut [T],
@@ -1113,7 +1168,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
                 .calc_out_rgrad)(
                 t,
                 yy.as_ptr(),
-                data.as_ptr(),
+                data.as_ptr() as *mut T,
                 ddata.as_ptr() as *mut T,
                 out.as_ptr(),
                 dout.as_ptr() as *mut T,
@@ -1220,12 +1275,12 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         };
     }
 
-    /// Forward-over-forward derivative of the right-hand side. The input-dependent tensors are
-    /// computed again in this function (as in [Self::rhs_sgrad]), so call [Self::set_inputs]
-    /// on `data` first. Seed direction 1 in `dyy` (state) and `ddata` (inputs, with
-    /// [Self::set_inputs]), and direction 2 in `yy_t` and `data_t`. Set `dyy_t` and `ddata_t`
-    /// to zero. The first derivative in direction 1 is in `drr` and the second derivative is
-    /// in `drr_t`.
+    /// Forward-over-forward derivative of the right-hand side. All tensors are computed again in
+    /// this function and are written to `data` (their tangents to `data_t`), so it is sufficient
+    /// to call [Self::set_inputs] on `data` first. Seed direction 1 in `dyy` (state) and `ddata`
+    /// (inputs, with [Self::set_inputs]), and direction 2 in `yy_t` and `data_t`. Set `dyy_t` and
+    /// `ddata_t` to zero. The first derivative in direction 1 is in `drr` and the second
+    /// derivative is in `drr_t`.
     #[allow(clippy::too_many_arguments)]
     pub fn rhs_grad_grad(
         &self,
@@ -1234,7 +1289,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         yy_t: &[T],
         dyy: &[T],
         dyy_t: &[T],
-        data: &[T],
+        data: &mut [T],
         data_t: &mut [T],
         ddata: &mut [T],
         ddata_t: &mut [T],
@@ -1263,7 +1318,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
                 yy_t.as_ptr(),
                 dyy.as_ptr(),
                 dyy_t.as_ptr(),
-                data.as_ptr(),
+                data.as_ptr() as *mut T,
                 data_t.as_ptr() as *mut T,
                 ddata.as_ptr() as *mut T,
                 ddata_t.as_ptr() as *mut T,
@@ -1277,8 +1332,9 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         });
     }
 
-    /// Forward-over-reverse derivative of the right-hand side. The input-dependent tensors are
-    /// computed again in this function, so call [Self::set_inputs] on `data` first. Seed the
+    /// Forward-over-reverse derivative of the right-hand side. All tensors are computed again in
+    /// this function and are written to `data` (their tangents to `data_t`), so it is sufficient
+    /// to call [Self::set_inputs] on `data` first. Seed the
     /// adjoint in `drr` (set `drr_t` to zero) and the tangent direction in `yy_t` and `data_t`
     /// (inputs, with [Self::set_inputs]). Set `dyy`, `dyy_t`, `ddata` and `ddata_t` to zero.
     /// The first-order adjoint is in `dyy` (state) and `ddata` (read the inputs part with
@@ -1291,7 +1347,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         yy_t: &[T],
         dyy: &mut [T],
         dyy_t: &mut [T],
-        data: &[T],
+        data: &mut [T],
         data_t: &mut [T],
         ddata: &mut [T],
         ddata_t: &mut [T],
@@ -1320,7 +1376,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
                 yy_t.as_ptr(),
                 dyy.as_ptr() as *mut T,
                 dyy_t.as_ptr() as *mut T,
-                data.as_ptr(),
+                data.as_ptr() as *mut T,
                 data_t.as_ptr() as *mut T,
                 ddata.as_ptr() as *mut T,
                 ddata_t.as_ptr() as *mut T,
@@ -1342,7 +1398,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         t: T,
         yy: &[T],
         yy_t: &[T],
-        data: &[T],
+        data: &mut [T],
         data_t: &mut [T],
         ddata: &mut [T],
         ddata_t: &mut [T],
@@ -1367,7 +1423,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
                 t,
                 yy.as_ptr(),
                 yy_t.as_ptr(),
-                data.as_ptr(),
+                data.as_ptr() as *mut T,
                 data_t.as_ptr() as *mut T,
                 ddata.as_ptr() as *mut T,
                 ddata_t.as_ptr() as *mut T,
@@ -1391,7 +1447,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         yy_t: &[T],
         dyy: &[T],
         dyy_t: &[T],
-        data: &[T],
+        data: &mut [T],
         data_t: &mut [T],
         ddata: &mut [T],
         ddata_t: &mut [T],
@@ -1420,7 +1476,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
                 yy_t.as_ptr(),
                 dyy.as_ptr(),
                 dyy_t.as_ptr(),
-                data.as_ptr(),
+                data.as_ptr() as *mut T,
                 data_t.as_ptr() as *mut T,
                 ddata.as_ptr() as *mut T,
                 ddata_t.as_ptr() as *mut T,
@@ -1444,7 +1500,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         yy_t: &[T],
         dyy: &mut [T],
         dyy_t: &mut [T],
-        data: &[T],
+        data: &mut [T],
         data_t: &mut [T],
         ddata: &mut [T],
         ddata_t: &mut [T],
@@ -1473,7 +1529,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
                 yy_t.as_ptr(),
                 dyy.as_ptr() as *mut T,
                 dyy_t.as_ptr() as *mut T,
-                data.as_ptr(),
+                data.as_ptr() as *mut T,
                 data_t.as_ptr() as *mut T,
                 ddata.as_ptr() as *mut T,
                 ddata_t.as_ptr() as *mut T,
@@ -1495,7 +1551,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         t: T,
         yy: &[T],
         yy_t: &[T],
-        data: &[T],
+        data: &mut [T],
         data_t: &mut [T],
         ddata: &mut [T],
         ddata_t: &mut [T],
@@ -1520,7 +1576,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
                 t,
                 yy.as_ptr(),
                 yy_t.as_ptr(),
-                data.as_ptr(),
+                data.as_ptr() as *mut T,
                 data_t.as_ptr() as *mut T,
                 ddata.as_ptr() as *mut T,
                 ddata_t.as_ptr() as *mut T,
@@ -1546,7 +1602,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         yy_t: &[T],
         dyy: &[T],
         dyy_t: &[T],
-        data: &[T],
+        data: &mut [T],
         data_t: &mut [T],
         ddata: &mut [T],
         ddata_t: &mut [T],
@@ -1579,7 +1635,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
                 yy_t.as_ptr(),
                 dyy.as_ptr(),
                 dyy_t.as_ptr(),
-                data.as_ptr(),
+                data.as_ptr() as *mut T,
                 data_t.as_ptr() as *mut T,
                 ddata.as_ptr() as *mut T,
                 ddata_t.as_ptr() as *mut T,
@@ -1604,7 +1660,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         yy_t: &[T],
         dyy: &mut [T],
         dyy_t: &mut [T],
-        data: &[T],
+        data: &mut [T],
         data_t: &mut [T],
         ddata: &mut [T],
         ddata_t: &mut [T],
@@ -1637,7 +1693,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
                 yy_t.as_ptr(),
                 dyy.as_ptr() as *mut T,
                 dyy_t.as_ptr() as *mut T,
-                data.as_ptr(),
+                data.as_ptr() as *mut T,
                 data_t.as_ptr() as *mut T,
                 ddata.as_ptr() as *mut T,
                 ddata_t.as_ptr() as *mut T,
@@ -1660,7 +1716,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         t: T,
         yy: &[T],
         yy_t: &[T],
-        data: &[T],
+        data: &mut [T],
         data_t: &mut [T],
         ddata: &mut [T],
         ddata_t: &mut [T],
@@ -1689,7 +1745,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
                 t,
                 yy.as_ptr(),
                 yy_t.as_ptr(),
-                data.as_ptr(),
+                data.as_ptr() as *mut T,
                 data_t.as_ptr() as *mut T,
                 ddata.as_ptr() as *mut T,
                 ddata_t.as_ptr() as *mut T,
@@ -1715,7 +1771,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         yy_t: &[T],
         dyy: &[T],
         dyy_t: &[T],
-        data: &[T],
+        data: &mut [T],
         data_t: &mut [T],
         ddata: &mut [T],
         ddata_t: &mut [T],
@@ -1748,7 +1804,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
                 yy_t.as_ptr(),
                 dyy.as_ptr(),
                 dyy_t.as_ptr(),
-                data.as_ptr(),
+                data.as_ptr() as *mut T,
                 data_t.as_ptr() as *mut T,
                 ddata.as_ptr() as *mut T,
                 ddata_t.as_ptr() as *mut T,
@@ -1773,7 +1829,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         yy_t: &[T],
         dyy: &mut [T],
         dyy_t: &mut [T],
-        data: &[T],
+        data: &mut [T],
         data_t: &mut [T],
         ddata: &mut [T],
         ddata_t: &mut [T],
@@ -1806,7 +1862,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
                 yy_t.as_ptr(),
                 dyy.as_ptr() as *mut T,
                 dyy_t.as_ptr() as *mut T,
-                data.as_ptr(),
+                data.as_ptr() as *mut T,
                 data_t.as_ptr() as *mut T,
                 ddata.as_ptr() as *mut T,
                 ddata_t.as_ptr() as *mut T,
@@ -1829,7 +1885,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         t: T,
         yy: &[T],
         yy_t: &[T],
-        data: &[T],
+        data: &mut [T],
         data_t: &mut [T],
         ddata: &mut [T],
         ddata_t: &mut [T],
@@ -1858,7 +1914,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
                 t,
                 yy.as_ptr(),
                 yy_t.as_ptr(),
-                data.as_ptr(),
+                data.as_ptr() as *mut T,
                 data_t.as_ptr() as *mut T,
                 ddata.as_ptr() as *mut T,
                 ddata_t.as_ptr() as *mut T,
@@ -1883,7 +1939,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         yy_t: &mut [T],
         dyy: &mut [T],
         dyy_t: &mut [T],
-        data: &[T],
+        data: &mut [T],
         data_t: &mut [T],
         ddata: &mut [T],
         ddata_t: &mut [T],
@@ -1903,7 +1959,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
                 yy_t.as_ptr() as *mut T,
                 dyy.as_ptr() as *mut T,
                 dyy_t.as_ptr() as *mut T,
-                data.as_ptr(),
+                data.as_ptr() as *mut T,
                 data_t.as_ptr() as *mut T,
                 ddata.as_ptr() as *mut T,
                 ddata_t.as_ptr() as *mut T,
@@ -1925,7 +1981,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         yy_t: &mut [T],
         dyy: &mut [T],
         dyy_t: &mut [T],
-        data: &[T],
+        data: &mut [T],
         data_t: &mut [T],
         ddata: &mut [T],
         ddata_t: &mut [T],
@@ -1945,7 +2001,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
                 yy_t.as_ptr() as *mut T,
                 dyy.as_ptr() as *mut T,
                 dyy_t.as_ptr() as *mut T,
-                data.as_ptr(),
+                data.as_ptr() as *mut T,
                 data_t.as_ptr() as *mut T,
                 ddata.as_ptr() as *mut T,
                 ddata_t.as_ptr() as *mut T,
@@ -2246,7 +2302,7 @@ mod tests {
             compiler.set_u0_grad(
                 u0.as_mut_slice(),
                 du0_zero.as_mut_slice(),
-                data.as_slice(),
+                data.as_mut_slice(),
                 ddata.as_mut_slice(),
             );
             let mut dres = vec![T::zero(); n_states];
@@ -2254,7 +2310,7 @@ mod tests {
                 T::zero(),
                 u0.as_slice(),
                 du0.as_slice(),
-                data.as_slice(),
+                data.as_mut_slice(),
                 ddata.as_mut_slice(),
                 res.as_slice(),
                 dres.as_mut_slice(),
@@ -2277,7 +2333,7 @@ mod tests {
                 T::zero(),
                 u0.as_slice(),
                 du0_rev.as_mut_slice(),
-                data.as_slice(),
+                data.as_mut_slice(),
                 ddata.as_mut_slice(),
                 out.as_slice(),
                 dout_rev.as_mut_slice(),
@@ -2286,7 +2342,7 @@ mod tests {
                 T::zero(),
                 u0.as_slice(),
                 du0_rev.as_mut_slice(),
-                data.as_slice(),
+                data.as_mut_slice(),
                 ddata.as_mut_slice(),
                 res.as_slice(),
                 dres_rev.as_mut_slice(),
@@ -2294,7 +2350,7 @@ mod tests {
             compiler.set_u0_rgrad(
                 u0.as_mut_slice(),
                 du0_rev.as_mut_slice(),
-                data.as_slice(),
+                data.as_mut_slice(),
                 ddata.as_mut_slice(),
             );
             let mut dinputs_rev = vec![T::zero(); n_inputs];
@@ -2492,7 +2548,7 @@ mod tests {
             T::zero(),
             yy.as_slice(),
             dyy.as_slice(),
-            data.as_slice(),
+            data.as_mut_slice(),
             ddata.as_mut_slice(),
             stop.as_slice(),
             dstop.as_mut_slice(),
@@ -2508,7 +2564,7 @@ mod tests {
                 T::zero(),
                 yy.as_slice(),
                 dyy_rev.as_mut_slice(),
-                data.as_slice(),
+                data.as_mut_slice(),
                 ddata_rev.as_mut_slice(),
                 stop.as_slice(),
                 dstop_rev.as_mut_slice(),
@@ -2533,7 +2589,7 @@ mod tests {
             compiler.calc_stop_sgrad(
                 T::zero(),
                 yy.as_slice(),
-                data.as_slice(),
+                data.as_mut_slice(),
                 ddata_s.as_mut_slice(),
                 stop.as_slice(),
                 dstop_s.as_mut_slice(),
@@ -2546,7 +2602,7 @@ mod tests {
             compiler.calc_stop_srgrad(
                 T::zero(),
                 yy.as_slice(),
-                data.as_slice(),
+                data.as_mut_slice(),
                 ddata_sr.as_mut_slice(),
                 stop.as_slice(),
                 dstop_sr.as_mut_slice(),
@@ -2694,7 +2750,7 @@ mod tests {
             T::zero(),
             yy.as_slice(),
             dyy.as_slice(),
-            data.as_slice(),
+            data.as_mut_slice(),
             ddata.as_mut_slice(),
             reset.as_slice(),
             dreset.as_mut_slice(),
@@ -2710,7 +2766,7 @@ mod tests {
                 T::zero(),
                 yy.as_slice(),
                 dyy_rev.as_mut_slice(),
-                data.as_slice(),
+                data.as_mut_slice(),
                 ddata_rev.as_mut_slice(),
                 reset.as_slice(),
                 dreset_rev.as_mut_slice(),
@@ -2735,7 +2791,7 @@ mod tests {
             compiler.reset_sgrad(
                 T::zero(),
                 yy.as_slice(),
-                data.as_slice(),
+                data.as_mut_slice(),
                 ddata_s.as_mut_slice(),
                 reset.as_slice(),
                 dreset_s.as_mut_slice(),
@@ -2748,7 +2804,7 @@ mod tests {
             compiler.reset_srgrad(
                 T::zero(),
                 yy.as_slice(),
-                data.as_slice(),
+                data.as_mut_slice(),
                 ddata_sr.as_mut_slice(),
                 reset.as_slice(),
                 dreset_sr.as_mut_slice(),
@@ -2947,7 +3003,7 @@ mod tests {
             T::zero(),
             u0.as_slice(),
             dyy0.as_slice(),
-            data.as_slice(),
+            data.as_mut_slice(),
             ddata0.as_mut_slice(),
             rr0.as_slice(),
             drr0.as_mut_slice(),
@@ -2957,7 +3013,7 @@ mod tests {
             T::zero(),
             u0.as_slice(),
             dyy1.as_slice(),
-            data.as_slice(),
+            data.as_mut_slice(),
             ddata1.as_mut_slice(),
             rr1.as_slice(),
             drr1.as_mut_slice(),
@@ -3298,7 +3354,7 @@ mod tests {
         compiler.set_inputs_grad(
             inputs.as_slice(),
             dinputs.as_slice(),
-            data.as_mut_slice(),
+            data.as_slice(),
             ddata.as_mut_slice(),
             0,
         );
@@ -3349,7 +3405,7 @@ mod tests {
                 T::zero(),
                 u0.as_slice(),
                 du0.as_mut_slice(),
-                data.as_slice(),
+                data.as_mut_slice(),
                 ddata.as_mut_slice(),
                 out.as_slice(),
                 dout.as_mut_slice(),
@@ -3358,7 +3414,7 @@ mod tests {
                 T::zero(),
                 u0.as_slice(),
                 du0.as_mut_slice(),
-                data.as_slice(),
+                data.as_mut_slice(),
                 ddata.as_mut_slice(),
                 res.as_slice(),
                 dres.as_mut_slice(),
@@ -3366,7 +3422,7 @@ mod tests {
             compiler.set_u0_rgrad(
                 u0.as_mut_slice(),
                 du0.as_mut_slice(),
-                data.as_slice(),
+                data.as_mut_slice(),
                 ddata.as_mut_slice(),
             );
             compiler.get_inputs(dinputs.as_mut_slice(), ddata.as_slice());
@@ -3380,7 +3436,7 @@ mod tests {
             compiler.rhs_sgrad(
                 T::zero(),
                 u0.as_slice(),
-                data.as_slice(),
+                data.as_mut_slice(),
                 ddata.as_mut_slice(),
                 res.as_slice(),
                 dres.as_mut_slice(),
@@ -3399,7 +3455,7 @@ mod tests {
             compiler.calc_out_sgrad(
                 T::zero(),
                 u0.as_slice(),
-                data.as_slice(),
+                data.as_mut_slice(),
                 ddata.as_mut_slice(),
                 out.as_slice(),
                 dout.as_mut_slice(),
@@ -3422,7 +3478,7 @@ mod tests {
             compiler.rhs_srgrad(
                 T::zero(),
                 u0.as_slice(),
-                data.as_slice(),
+                data.as_mut_slice(),
                 ddata.as_mut_slice(),
                 res.as_slice(),
                 dres.as_mut_slice(),
@@ -3446,7 +3502,7 @@ mod tests {
             compiler.calc_out_srgrad(
                 T::zero(),
                 u0.as_slice(),
-                data.as_slice(),
+                data.as_mut_slice(),
                 ddata.as_mut_slice(),
                 out.as_slice(),
                 dout.as_mut_slice(),
@@ -4097,7 +4153,7 @@ mod tests {
             compiler.set_inputs_grad(
                 inputs.as_slice(),
                 dinputs.as_slice(),
-                data.as_mut_slice(),
+                data.as_slice(),
                 ddata.as_mut_slice(),
                 0,
             );
@@ -4419,7 +4475,7 @@ mod tests {
         compiler.set_u0_sgrad(
             u0.as_mut_slice(),
             du0.as_mut_slice(),
-            data.as_slice(),
+            data.as_mut_slice(),
             ddata.as_mut_slice(),
         );
         assert_relative_eq!(
@@ -4528,7 +4584,7 @@ mod tests {
         compiler.set_inputs_grad(
             inputs.as_slice(),
             dinputs.as_slice(),
-            data.as_mut_slice(),
+            data.as_slice(),
             ddata.as_mut_slice(),
             0,
         );
@@ -4568,12 +4624,414 @@ mod tests {
         }
     }
 
+    /// Models and functions for the tests of the first-order and second-order derivatives. Each
+    /// first-order function gets new `data` from [gradient_check::data_at], with no call of the
+    /// primal function.
+    #[cfg(any(feature = "llvm", feature = "cranelift"))]
+    mod gradient_check {
+        use super::*;
+
+        pub const T0: f64 = 0.3;
+
+        // the compiled code reads `s_i[N]` back from data
+        pub const STATE_TENSOR: &str = "
+            in_i { a = 1, b = 3 }
+            u_i { y = 1 }
+            s_i { a * y * y, b * y }
+            F_i { s_i[N] * y }
+            reset_i { s_i[N] * a }
+            stop_i { s_i[N] * y - 2 }
+            out_i { s_i[N] * s_i[N] }
+        ";
+
+        // the compiled code reads `r_i` back from data in a different loop
+        pub fn loop_text(n: usize) -> String {
+            format!(
+                "
+                in_i {{ a = 1, b = 3 }}
+                u_i {{ (0:{n}): y = 1 }}
+                r_i {{ a * y_i * y_i }}
+                F_i {{ r_i * y_i }}
+                reset_i {{ r_i * b }}
+                stop_i {{ r_i * y_i - 2 }}
+                out_i {{ r_i * r_i }}
+                "
+            )
+        }
+
+        pub fn compile<M: CodegenModuleCompile + CodegenModuleJit>(
+            text: &str,
+            second_order: bool,
+            mode: CompilerMode,
+        ) -> anyhow::Result<Compiler<M, f64>> {
+            let model = parse_ds_string(text).unwrap();
+            let discrete_model = DiscreteModel::build("gradient_check", &model).unwrap();
+            Compiler::from_discrete_model(
+                &discrete_model,
+                CompilerOptions {
+                    mode,
+                    debug: false,
+                    constants_use_jit: true,
+                    second_order,
+                },
+                Some(text),
+            )
+        }
+
+        /// A compiled model and the model index `N` of the check
+        pub struct Case<M: CodegenModule> {
+            pub c: Compiler<M, f64>,
+            pub n: u32,
+        }
+
+        impl<M: CodegenModule> std::ops::Deref for Case<M> {
+            type Target = Compiler<M, f64>;
+            fn deref(&self) -> &Self::Target {
+                &self.c
+            }
+        }
+
+        pub fn direction(n: usize, seed: f64) -> Vec<f64> {
+            (0..n)
+                .map(|i| 0.5 + 0.4 * ((i as f64 + 1.0) * seed).sin())
+                .collect()
+        }
+
+        pub fn dot(a: &[f64], b: &[f64]) -> f64 {
+            a.iter().zip(b).map(|(x, y)| x * y).sum()
+        }
+
+        pub fn assert_close(a: &[f64], b: &[f64], what: &str) {
+            assert_eq!(a.len(), b.len(), "{what}: length");
+            for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                let tol = 1e-5 * (1.0 + x.abs().max(y.abs()));
+                assert!((x - y).abs() <= tol, "{what}[{i}]: {x} != {y}");
+            }
+        }
+
+        /// central finite difference of `f(u, p)` in direction `(b_u, b_p)`
+        pub fn fd(
+            f: impl Fn(&[f64], &[f64]) -> Vec<f64>,
+            u: &[f64],
+            p: &[f64],
+            b_u: &[f64],
+            b_p: &[f64],
+        ) -> Vec<f64> {
+            let h = 1e-6;
+            let shift = |x: &[f64], d: &[f64], s: f64| -> Vec<f64> {
+                x.iter().zip(d).map(|(x, d)| x + s * h * d).collect()
+            };
+            let fp = f(&shift(u, b_u, 1.0), &shift(p, b_p, 1.0));
+            let fm = f(&shift(u, b_u, -1.0), &shift(p, b_p, -1.0));
+            fp.iter()
+                .zip(&fm)
+                .map(|(a, b)| (a - b) / (2.0 * h))
+                .collect()
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub enum Target {
+            Rhs,
+            Out,
+            Reset,
+            Stop,
+        }
+
+        pub fn out_len<M: CodegenModuleCompile + CodegenModuleJit>(
+            c: &Case<M>,
+            target: Target,
+        ) -> usize {
+            match target {
+                Target::Rhs => c.number_of_states(),
+                Target::Out => c.number_of_outputs(),
+                Target::Reset => c.number_of_states(),
+                Target::Stop => c.number_of_stop,
+            }
+        }
+
+        // data after set_params in diffsol: inputs, then the input-dependent tensors
+        pub fn data_at<M: CodegenModuleCompile + CodegenModuleJit>(
+            c: &Case<M>,
+            p: &[f64],
+        ) -> Vec<f64> {
+            let mut data = c.get_new_data();
+            c.set_inputs(p, &mut data, c.n);
+            let mut u0 = vec![0.0; c.number_of_states()];
+            c.set_u0(&mut u0, &mut data);
+            data
+        }
+
+        // seed for an input direction (set_inputs is a linear copy)
+        pub fn input_seed<M: CodegenModuleCompile + CodegenModuleJit>(
+            c: &Case<M>,
+            v: &[f64],
+        ) -> Vec<f64> {
+            let mut ddata = c.get_new_data();
+            c.set_inputs(v, &mut ddata, c.n);
+            ddata
+        }
+
+        // adjoint of the inputs (the transpose of set_inputs)
+        pub fn input_adjoint<M: CodegenModuleCompile + CodegenModuleJit>(
+            c: &Case<M>,
+            ddata: &[f64],
+        ) -> Vec<f64> {
+            let mut dp = vec![0.0; c.number_of_parameters()];
+            c.get_inputs(&mut dp, ddata);
+            dp
+        }
+
+        // forward, in the state direction `a_u` and the data direction `ddata`
+        pub fn grad<M: CodegenModuleCompile + CodegenModuleJit>(
+            c: &Case<M>,
+            target: Target,
+            u: &[f64],
+            p: &[f64],
+            a_u: &[f64],
+            mut ddata: Vec<f64>,
+        ) -> Vec<f64> {
+            let mut data = data_at(c, p);
+            let rr = vec![0.0; out_len(c, target)];
+            let mut drr = rr.clone();
+            match target {
+                Target::Rhs => c.rhs_grad(T0, u, a_u, &mut data, &mut ddata, &rr, &mut drr),
+                Target::Out => c.calc_out_grad(T0, u, a_u, &mut data, &mut ddata, &rr, &mut drr),
+                Target::Reset => c.reset_grad(T0, u, a_u, &mut data, &mut ddata, &rr, &mut drr),
+                Target::Stop => c.calc_stop_grad(T0, u, a_u, &mut data, &mut ddata, &rr, &mut drr),
+            }
+            drr
+        }
+
+        // forward, in the input direction `a_p`: dF/dp [a_p]
+        pub fn sgrad<M: CodegenModuleCompile + CodegenModuleJit>(
+            c: &Case<M>,
+            target: Target,
+            u: &[f64],
+            p: &[f64],
+            a_p: &[f64],
+        ) -> Vec<f64> {
+            let mut data = data_at(c, p);
+            let mut ddata = input_seed(c, a_p);
+            let rr = vec![0.0; out_len(c, target)];
+            let mut drr = rr.clone();
+            match target {
+                Target::Rhs => c.rhs_sgrad(T0, u, &mut data, &mut ddata, &rr, &mut drr),
+                Target::Out => c.calc_out_sgrad(T0, u, &mut data, &mut ddata, &rr, &mut drr),
+                Target::Reset => c.reset_sgrad(T0, u, &mut data, &mut ddata, &rr, &mut drr),
+                Target::Stop => c.calc_stop_sgrad(T0, u, &mut data, &mut ddata, &rr, &mut drr),
+            }
+            drr
+        }
+
+        // reverse, in the inputs: dF/dp^T lam
+        pub fn srgrad<M: CodegenModuleCompile + CodegenModuleJit>(
+            c: &Case<M>,
+            target: Target,
+            u: &[f64],
+            p: &[f64],
+            lam: &[f64],
+        ) -> Vec<f64> {
+            let mut data = data_at(c, p);
+            let mut ddata = c.get_new_data();
+            let rr = vec![0.0; lam.len()];
+            let mut drr = lam.to_vec();
+            match target {
+                Target::Rhs => c.rhs_srgrad(T0, u, &mut data, &mut ddata, &rr, &mut drr),
+                Target::Out => c.calc_out_srgrad(T0, u, &mut data, &mut ddata, &rr, &mut drr),
+                Target::Reset => c.reset_srgrad(T0, u, &mut data, &mut ddata, &rr, &mut drr),
+                Target::Stop => c.calc_stop_srgrad(T0, u, &mut data, &mut ddata, &rr, &mut drr),
+            }
+            input_adjoint(c, &ddata)
+        }
+
+        // reverse, in the state: dF/du^T lam
+        pub fn rgrad<M: CodegenModuleCompile + CodegenModuleJit>(
+            c: &Case<M>,
+            target: Target,
+            u: &[f64],
+            p: &[f64],
+            lam: &[f64],
+        ) -> Vec<f64> {
+            let mut data = data_at(c, p);
+            let mut ddata = c.get_new_data();
+            let mut du = vec![0.0; u.len()];
+            let rr = vec![0.0; lam.len()];
+            let mut drr = lam.to_vec();
+            match target {
+                Target::Rhs => c.rhs_rgrad(T0, u, &mut du, &mut data, &mut ddata, &rr, &mut drr),
+                Target::Out => {
+                    c.calc_out_rgrad(T0, u, &mut du, &mut data, &mut ddata, &rr, &mut drr)
+                }
+                Target::Reset => {
+                    c.reset_rgrad(T0, u, &mut du, &mut data, &mut ddata, &rr, &mut drr)
+                }
+                Target::Stop => {
+                    c.calc_stop_rgrad(T0, u, &mut du, &mut data, &mut ddata, &rr, &mut drr)
+                }
+            }
+            du
+        }
+    }
+
+    /// The gradient functions need only `set_inputs` and `set_u0` on `data`. These tests do not
+    /// call the primal function on the `data` that a gradient function gets.
+    #[cfg(any(feature = "llvm", feature = "cranelift"))]
+    mod first_order {
+        use super::gradient_check::*;
+        use super::*;
+
+        const TIME_TENSOR: &str = "
+            in_i { a = 1, b = 3 }
+            u_i { y = b }
+            q_i { t * a, t * t }
+            F_i { q_i[N] * y * y }
+            reset_i { q_i[N] * y * a }
+            stop_i { q_i[N] * y - 2 }
+            out_i { q_i[N] * y * b }
+        ";
+
+        /// compare all first-order functions with finite differences, for each model index in `ns`
+        fn first_order_check<M: CodegenModuleCompile + CodegenModuleJit>(
+            text: &str,
+            u: &[f64],
+            ns: &[u32],
+            mode: CompilerMode,
+        ) {
+            let c = compile::<M>(text, false, mode).unwrap();
+            let mut c = Case { c, n: 0 };
+            let p = [0.8, 1.3];
+            let (nu, np) = (u.len(), p.len());
+            let (a_u, a_p) = (direction(nu, 1.3), direction(np, 0.7));
+            let (z_u, z_p) = (vec![0.0; nu], vec![0.0; np]);
+
+            for &n in ns {
+                c.n = n;
+                for target in [Target::Rhs, Target::Out, Target::Reset, Target::Stop] {
+                    let len = out_len(&c, target);
+                    let primal = |u: &[f64], p: &[f64]| {
+                        let mut data = data_at(&c, p);
+                        let mut rr = vec![0.0; len];
+                        match target {
+                            Target::Rhs => c.rhs(T0, u, &mut data, &mut rr),
+                            Target::Out => c.calc_out(T0, u, &mut data, &mut rr),
+                            Target::Reset => c.reset(T0, u, &mut data, &mut rr),
+                            Target::Stop => c.calc_stop(T0, u, &mut data, &mut rr),
+                        }
+                        rr
+                    };
+                    let name = |f: &str| format!("{target:?} {f} N={n}");
+
+                    // the input-dependent tensors also need a tangent
+                    let mut ddata = input_seed(&c, &a_p);
+                    c.set_u0_grad(&z_u, &mut z_u.clone(), &mut data_at(&c, &p), &mut ddata);
+                    let drr = grad(&c, target, u, &p, &a_u, ddata);
+                    assert_close(&drr, &fd(primal, u, &p, &a_u, &a_p), &name("grad"));
+
+                    if !c.supports_reverse_autodiff() {
+                        continue;
+                    }
+                    let fd_u = fd(primal, u, &p, &a_u, &z_p);
+                    let fd_p = fd(primal, u, &p, &z_u, &a_p);
+                    assert_close(&sgrad(&c, target, u, &p, &a_p), &fd_p, &name("sgrad"));
+
+                    let lam = direction(len, 0.9);
+                    let du = rgrad(&c, target, u, &p, &lam);
+                    assert_close(&[dot(&a_u, &du)], &[dot(&lam, &fd_u)], &name("rgrad"));
+                    let dp = srgrad(&c, target, u, &p, &lam);
+                    assert_close(&[dot(&a_p, &dp)], &[dot(&lam, &fd_p)], &name("srgrad"));
+                }
+            }
+        }
+
+        macro_rules! first_order_tests {
+            ($backend:ident, $module:ty) => {
+                mod $backend {
+                    use super::*;
+
+                    #[test]
+                    fn first_order_state_tensor() {
+                        let mode = CompilerMode::SingleThreaded;
+                        first_order_check::<$module>(STATE_TENSOR, &[0.7], &[0, 1], mode);
+                    }
+
+                    #[test]
+                    fn first_order_time_tensor() {
+                        let mode = CompilerMode::SingleThreaded;
+                        first_order_check::<$module>(TIME_TENSOR, &[0.7], &[0, 1], mode);
+                    }
+
+                    #[test]
+                    fn first_order_tensor_in_other_loop() {
+                        let mode = CompilerMode::SingleThreaded;
+                        first_order_check::<$module>(
+                            &loop_text(20),
+                            &direction(20, 0.4),
+                            &[0],
+                            mode,
+                        );
+                    }
+
+                    #[cfg(feature = "rayon")]
+                    #[test]
+                    fn first_order_tensor_in_other_loop_threaded() {
+                        let mode = CompilerMode::MultiThreaded(Some(2));
+                        first_order_check::<$module>(
+                            &loop_text(40),
+                            &direction(40, 0.4),
+                            &[0],
+                            mode,
+                        );
+                    }
+                }
+            };
+        }
+
+        #[cfg(feature = "llvm")]
+        first_order_tests!(llvm, crate::LlvmModule);
+        #[cfg(feature = "cranelift")]
+        first_order_tests!(cranelift, crate::CraneliftJitModule);
+
+        #[cfg(feature = "llvm")]
+        #[test]
+        fn first_order_mass_rgrad() {
+            let text = "
+                in_i { a = 2, b = 3 }
+                u_i { x = 1, y = 1 }
+                dudt_i { dxdt = 0, dydt = 0 }
+                q_i { t * a, t * t }
+                M_i { q_i[N] * (dxdt + 2 * dydt), q_i[N] * dydt }
+                F_i { x, y }
+                out_i { x }
+            ";
+            let c =
+                compile::<crate::LlvmModule>(text, false, CompilerMode::SingleThreaded).unwrap();
+            for n in [0, 1] {
+                let mut data = c.get_new_data();
+                c.set_inputs(&[0.8, 1.3], &mut data, n);
+                c.set_u0(&mut [0.0; 2], &mut data);
+                let mut primal_data = data.clone();
+                let lam = [0.6, -0.9];
+                let mut dv = vec![0.0; 2];
+                let mut ddata = c.get_new_data();
+                c.mass_rgrad(T0, &mut dv, &mut data, &mut ddata, &mut lam.clone());
+                for (j, dv) in dv.iter().enumerate() {
+                    let mut e = [0.0; 2];
+                    e[j] = 1.0;
+                    let mut me = [0.0; 2];
+                    c.mass(T0, &e, &mut primal_data, &mut me);
+                    assert_close(&[*dv], &[dot(&lam, &me)], &format!("mass_rgrad[{j}]"));
+                }
+            }
+        }
+    }
+
     #[cfg(feature = "llvm")]
     mod second_order {
+        use super::gradient_check::*;
         use super::*;
 
         type C = Compiler<crate::LlvmModule, f64>;
-        const T0: f64 = 0.3;
+        type Case = super::gradient_check::Case<crate::LlvmModule>;
 
         const LOGISTIC: &str = "
             in_i { r = 1, k = 1 }
@@ -4602,158 +5060,35 @@ mod tests {
             out_i { a * x * x, b * y + x * y }
         ";
 
-        fn compile(text: &str, second_order: bool, mode: CompilerMode) -> anyhow::Result<C> {
-            let model = parse_ds_string(text).unwrap();
-            let discrete_model = DiscreteModel::build("second_order", &model).unwrap();
-            C::from_discrete_model(
-                &discrete_model,
-                CompilerOptions {
-                    mode,
-                    debug: false,
-                    constants_use_jit: true,
-                    second_order,
-                },
-                Some(text),
-            )
-        }
-
-        fn direction(n: usize, seed: f64) -> Vec<f64> {
-            (0..n)
-                .map(|i| 0.5 + 0.4 * ((i as f64 + 1.0) * seed).sin())
-                .collect()
-        }
-
-        fn dot(a: &[f64], b: &[f64]) -> f64 {
-            a.iter().zip(b).map(|(x, y)| x * y).sum()
-        }
-
-        fn assert_close(a: &[f64], b: &[f64], what: &str) {
-            assert_eq!(a.len(), b.len(), "{what}: length");
-            for (i, (x, y)) in a.iter().zip(b).enumerate() {
-                let tol = 1e-5 * (1.0 + x.abs().max(y.abs()));
-                assert!((x - y).abs() <= tol, "{what}[{i}]: {x} != {y}");
-            }
-        }
-
-        /// central finite difference of `f(u, p)` in direction `(b_u, b_p)`
-        fn fd(
-            f: impl Fn(&[f64], &[f64]) -> Vec<f64>,
+        // first-order forward: dF/du [a_u] + dF/dp [a_p]
+        fn fwd(
+            c: &Case,
+            target: Target,
             u: &[f64],
             p: &[f64],
-            b_u: &[f64],
-            b_p: &[f64],
+            a_u: &[f64],
+            a_p: &[f64],
         ) -> Vec<f64> {
-            let h = 1e-6;
-            let shift = |x: &[f64], d: &[f64], s: f64| -> Vec<f64> {
-                x.iter().zip(d).map(|(x, d)| x + s * h * d).collect()
-            };
-            let fp = f(&shift(u, b_u, 1.0), &shift(p, b_p, 1.0));
-            let fm = f(&shift(u, b_u, -1.0), &shift(p, b_p, -1.0));
-            fp.iter()
-                .zip(&fm)
-                .map(|(a, b)| (a - b) / (2.0 * h))
-                .collect()
-        }
-
-        #[derive(Clone, Copy, PartialEq)]
-        enum Target {
-            Rhs,
-            Out,
-            Reset,
-            Stop,
-        }
-
-        fn out_len(c: &C, target: Target) -> usize {
-            match target {
-                Target::Rhs => c.number_of_states(),
-                Target::Out => c.number_of_outputs(),
-                Target::Reset => c.number_of_states(),
-                Target::Stop => c.number_of_stop,
-            }
-        }
-
-        // data after set_params in diffsol: inputs, then the input-dependent tensors
-        fn data_at(c: &C, p: &[f64]) -> Vec<f64> {
-            let mut data = c.get_new_data();
-            c.set_inputs(p, &mut data, 0);
-            let mut u0 = vec![0.0; c.number_of_states()];
-            c.set_u0(&mut u0, &mut data);
-            data
-        }
-
-        // seed for an input direction (set_inputs is a linear copy)
-        fn input_seed(c: &C, v: &[f64]) -> Vec<f64> {
-            let mut ddata = c.get_new_data();
-            c.set_inputs(v, &mut ddata, 0);
-            ddata
-        }
-
-        // adjoint of the inputs (the transpose of set_inputs)
-        fn input_adjoint(c: &C, ddata: &[f64]) -> Vec<f64> {
-            let mut dp = vec![0.0; c.number_of_parameters()];
-            c.get_inputs(&mut dp, ddata);
-            dp
-        }
-
-        // first-order forward: dF/du [a_u] + dF/dp [a_p]
-        fn fwd(c: &C, target: Target, u: &[f64], p: &[f64], a_u: &[f64], a_p: &[f64]) -> Vec<f64> {
-            let data = data_at(c, p);
-            let n = out_len(c, target);
-            let rr = vec![0.0; n];
-            let mut drr_u = vec![0.0; n];
-            let mut ddata = c.get_new_data();
-            match target {
-                Target::Rhs => c.rhs_grad(T0, u, a_u, &data, &mut ddata, &rr, &mut drr_u),
-                Target::Out => c.calc_out_grad(T0, u, a_u, &data, &mut ddata, &rr, &mut drr_u),
-                Target::Reset => c.reset_grad(T0, u, a_u, &data, &mut ddata, &rr, &mut drr_u),
-                Target::Stop => c.calc_stop_grad(T0, u, a_u, &data, &mut ddata, &rr, &mut drr_u),
-            }
-            let mut drr_p = vec![0.0; n];
-            let mut ddata = input_seed(c, a_p);
-            match target {
-                Target::Rhs => c.rhs_sgrad(T0, u, &data, &mut ddata, &rr, &mut drr_p),
-                Target::Out => c.calc_out_sgrad(T0, u, &data, &mut ddata, &rr, &mut drr_p),
-                Target::Reset => c.reset_sgrad(T0, u, &data, &mut ddata, &rr, &mut drr_p),
-                Target::Stop => c.calc_stop_sgrad(T0, u, &data, &mut ddata, &rr, &mut drr_p),
-            }
+            let drr_u = grad(c, target, u, p, a_u, c.get_new_data());
+            let drr_p = sgrad(c, target, u, p, a_p);
             drr_u.iter().zip(&drr_p).map(|(a, b)| a + b).collect()
         }
 
-        // first-order sens reverse: dF/dp^T lam
-        fn srev(c: &C, target: Target, u: &[f64], p: &[f64], lam: &[f64]) -> Vec<f64> {
-            let data = data_at(c, p);
-            let mut ddata = c.get_new_data();
-            let rr = vec![0.0; lam.len()];
-            let mut drr = lam.to_vec();
-            match target {
-                Target::Rhs => c.rhs_srgrad(T0, u, &data, &mut ddata, &rr, &mut drr),
-                Target::Out => c.calc_out_srgrad(T0, u, &data, &mut ddata, &rr, &mut drr),
-                Target::Reset => c.reset_srgrad(T0, u, &data, &mut ddata, &rr, &mut drr),
-                Target::Stop => c.calc_stop_srgrad(T0, u, &data, &mut ddata, &rr, &mut drr),
-            }
-            input_adjoint(c, &ddata)
-        }
-
         // first-order reverse: (dF/du^T lam, dF/dp^T lam)
-        fn rev(c: &C, target: Target, u: &[f64], p: &[f64], lam: &[f64]) -> (Vec<f64>, Vec<f64>) {
-            let data = data_at(c, p);
-            let mut ddata = c.get_new_data();
-            let mut du = vec![0.0; u.len()];
-            let rr = vec![0.0; lam.len()];
-            let mut drr = lam.to_vec();
-            match target {
-                Target::Rhs => c.rhs_rgrad(T0, u, &mut du, &data, &mut ddata, &rr, &mut drr),
-                Target::Out => c.calc_out_rgrad(T0, u, &mut du, &data, &mut ddata, &rr, &mut drr),
-                Target::Reset => c.reset_rgrad(T0, u, &mut du, &data, &mut ddata, &rr, &mut drr),
-                Target::Stop => c.calc_stop_rgrad(T0, u, &mut du, &data, &mut ddata, &rr, &mut drr),
-            }
-            (du, srev(c, target, u, p, lam))
+        fn rev(
+            c: &Case,
+            target: Target,
+            u: &[f64],
+            p: &[f64],
+            lam: &[f64],
+        ) -> (Vec<f64>, Vec<f64>) {
+            (rgrad(c, target, u, p, lam), srgrad(c, target, u, p, lam))
         }
 
         // forward-over-forward: returns (first-order result, second-order result)
         #[allow(clippy::too_many_arguments)]
         fn fwd_fwd(
-            c: &C,
+            c: &Case,
             target: Target,
             u: &[f64],
             p: &[f64],
@@ -4763,7 +5098,7 @@ mod tests {
             b_p: &[f64],
         ) -> (Vec<f64>, Vec<f64>) {
             let mut data = c.get_new_data();
-            c.set_inputs(p, &mut data, 0);
+            c.set_inputs(p, &mut data, c.n);
             let mut data_t = input_seed(c, b_p);
             let mut ddata = input_seed(c, a_p);
             let mut ddata_t = c.get_new_data();
@@ -4786,7 +5121,7 @@ mod tests {
                 b_u,
                 a_u,
                 &zeros_u,
-                &data,
+                &mut data,
                 &mut data_t,
                 &mut ddata,
                 &mut ddata_t,
@@ -4801,7 +5136,7 @@ mod tests {
         // forward-over-reverse: returns ((du, dp), (du_t, dp_t))
         #[allow(clippy::type_complexity)]
         fn fwd_rev(
-            c: &C,
+            c: &Case,
             target: Target,
             u: &[f64],
             p: &[f64],
@@ -4810,7 +5145,7 @@ mod tests {
             b_p: &[f64],
         ) -> ((Vec<f64>, Vec<f64>), (Vec<f64>, Vec<f64>)) {
             let mut data = c.get_new_data();
-            c.set_inputs(p, &mut data, 0);
+            c.set_inputs(p, &mut data, c.n);
             let mut data_t = input_seed(c, b_p);
             let mut ddata = c.get_new_data();
             let mut ddata_t = c.get_new_data();
@@ -4833,7 +5168,7 @@ mod tests {
                 b_u,
                 &mut du,
                 &mut du_t,
-                &data,
+                &mut data,
                 &mut data_t,
                 &mut ddata,
                 &mut ddata_t,
@@ -4850,7 +5185,7 @@ mod tests {
 
         // sens forward-over-reverse: returns (dp, dp_t)
         fn fwd_srev(
-            c: &C,
+            c: &Case,
             target: Target,
             u: &[f64],
             p: &[f64],
@@ -4859,7 +5194,7 @@ mod tests {
             b_p: &[f64],
         ) -> (Vec<f64>, Vec<f64>) {
             let mut data = c.get_new_data();
-            c.set_inputs(p, &mut data, 0);
+            c.set_inputs(p, &mut data, c.n);
             let mut data_t = input_seed(c, b_p);
             let mut ddata = c.get_new_data();
             let mut ddata_t = c.get_new_data();
@@ -4878,7 +5213,7 @@ mod tests {
                 T0,
                 u,
                 b_u,
-                &data,
+                &mut data,
                 &mut data_t,
                 &mut ddata,
                 &mut ddata_t,
@@ -4890,30 +5225,28 @@ mod tests {
             (input_adjoint(c, &ddata), input_adjoint(c, &ddata_t))
         }
 
-        fn fwd_u0(c: &C, p: &[f64], a_p: &[f64]) -> Vec<f64> {
-            let mut data = c.get_new_data();
-            c.set_inputs(p, &mut data, 0);
+        fn fwd_u0(c: &Case, p: &[f64], a_p: &[f64]) -> Vec<f64> {
+            let mut data = data_at(c, p);
             let mut ddata = input_seed(c, a_p);
             let n = c.number_of_states();
             let yy = vec![0.0; n];
             let mut dyy = vec![0.0; n];
-            c.set_u0_grad(&yy, &mut dyy, &data, &mut ddata);
+            c.set_u0_grad(&yy, &mut dyy, &mut data, &mut ddata);
             dyy
         }
 
-        fn rev_u0(c: &C, p: &[f64], lam: &[f64]) -> Vec<f64> {
-            let mut data = c.get_new_data();
-            c.set_inputs(p, &mut data, 0);
+        fn rev_u0(c: &Case, p: &[f64], lam: &[f64]) -> Vec<f64> {
+            let mut data = data_at(c, p);
             let mut ddata = c.get_new_data();
             let yy = vec![0.0; lam.len()];
             let mut dyy = lam.to_vec();
-            c.set_u0_rgrad(&yy, &mut dyy, &data, &mut ddata);
+            c.set_u0_rgrad(&yy, &mut dyy, &mut data, &mut ddata);
             input_adjoint(c, &ddata)
         }
 
-        fn fwd_fwd_u0(c: &C, p: &[f64], a_p: &[f64], b_p: &[f64]) -> (Vec<f64>, Vec<f64>) {
+        fn fwd_fwd_u0(c: &Case, p: &[f64], a_p: &[f64], b_p: &[f64]) -> (Vec<f64>, Vec<f64>) {
             let mut data = c.get_new_data();
-            c.set_inputs(p, &mut data, 0);
+            c.set_inputs(p, &mut data, c.n);
             let mut data_t = input_seed(c, b_p);
             let mut ddata = input_seed(c, a_p);
             let mut ddata_t = c.get_new_data();
@@ -4927,7 +5260,7 @@ mod tests {
                 &mut yy_t,
                 &mut dyy,
                 &mut dyy_t,
-                &data,
+                &mut data,
                 &mut data_t,
                 &mut ddata,
                 &mut ddata_t,
@@ -4935,9 +5268,9 @@ mod tests {
             (dyy, dyy_t)
         }
 
-        fn fwd_rev_u0(c: &C, p: &[f64], lam: &[f64], b_p: &[f64]) -> (Vec<f64>, Vec<f64>) {
+        fn fwd_rev_u0(c: &Case, p: &[f64], lam: &[f64], b_p: &[f64]) -> (Vec<f64>, Vec<f64>) {
             let mut data = c.get_new_data();
-            c.set_inputs(p, &mut data, 0);
+            c.set_inputs(p, &mut data, c.n);
             let mut data_t = input_seed(c, b_p);
             let mut ddata = c.get_new_data();
             let mut ddata_t = c.get_new_data();
@@ -4950,7 +5283,7 @@ mod tests {
                 &mut yy_t,
                 &mut dyy,
                 &mut dyy_t,
-                &data,
+                &mut data,
                 &mut data_t,
                 &mut ddata,
                 &mut ddata_t,
@@ -4958,8 +5291,10 @@ mod tests {
             (input_adjoint(c, &ddata), input_adjoint(c, &ddata_t))
         }
 
-        fn second_order_check(text: &str, u: &[f64], p: &[f64]) {
-            let c = compile(text, true, CompilerMode::SingleThreaded).unwrap();
+        /// check all second-order functions, for each model index in `ns`
+        fn second_order_check(text: &str, u: &[f64], p: &[f64], ns: &[u32]) {
+            let c = compile::<crate::LlvmModule>(text, true, CompilerMode::SingleThreaded).unwrap();
+            let mut c = Case { c, n: 0 };
             assert!(c.supports_second_order_autodiff());
             let (nu, np) = (c.number_of_states(), c.number_of_parameters());
             assert_eq!((nu, np), (u.len(), p.len()));
@@ -4976,98 +5311,101 @@ mod tests {
             if c.number_of_stop > 0 {
                 targets.push(Target::Stop);
             }
-            for target in targets {
-                let name = match target {
-                    Target::Rhs => "rhs",
-                    Target::Out => "out",
-                    Target::Reset => "reset",
-                    Target::Stop => "stop",
-                };
-                let lam = direction(out_len(&c, target), 0.9);
+            for &n in ns {
+                c.n = n;
+                for &target in &targets {
+                    let name = match target {
+                        Target::Rhs => "rhs",
+                        Target::Out => "out",
+                        Target::Reset => "reset",
+                        Target::Stop => "stop",
+                    };
+                    let lam = direction(out_len(&c, target), 0.9);
 
-                // first-order reverse vs forward
-                let (du_ref, dp_ref) = rev(&c, target, u, p, &lam);
-                for j in 0..nu {
-                    let mut e = vec![0.0; nu];
-                    e[j] = 1.0;
-                    let jv = fwd(&c, target, u, p, &e, &vec![0.0; np]);
-                    let expect = dot(&lam, &jv);
-                    assert_close(&[du_ref[j]], &[expect], &format!("{name}_rgrad du[{j}]"));
+                    // first-order reverse vs forward
+                    let (du_ref, dp_ref) = rev(&c, target, u, p, &lam);
+                    for j in 0..nu {
+                        let mut e = vec![0.0; nu];
+                        e[j] = 1.0;
+                        let jv = fwd(&c, target, u, p, &e, &vec![0.0; np]);
+                        let expect = dot(&lam, &jv);
+                        assert_close(&[du_ref[j]], &[expect], &format!("{name}_rgrad du[{j}]"));
+                    }
+                    for j in 0..np {
+                        let mut e = vec![0.0; np];
+                        e[j] = 1.0;
+                        let jv = fwd(&c, target, u, p, &vec![0.0; nu], &e);
+                        let expect = dot(&lam, &jv);
+                        assert_close(&[dp_ref[j]], &[expect], &format!("{name}_rgrad dp[{j}]"));
+                    }
+
+                    // forward-over-forward vs finite differences of forward
+                    let (first, second) = fwd_fwd(&c, target, u, p, &a_u, &a_p, &b_u, &b_p);
+                    assert_close(&first, &fwd(&c, target, u, p, &a_u, &a_p), name);
+                    let expect = fd(|u, p| fwd(&c, target, u, p, &a_u, &a_p), u, p, &b_u, &b_p);
+                    assert_close(&second, &expect, &format!("{name}_grad_grad"));
+
+                    // symmetry: H[a, b] == H[b, a]
+                    let (_, second_swap) = fwd_fwd(&c, target, u, p, &b_u, &b_p, &a_u, &a_p);
+                    assert_close(&second_swap, &second, &format!("{name}_grad_grad swap"));
+
+                    // forward-over-reverse vs finite differences of reverse
+                    let ((du, dp), (du_t, dp_t)) = fwd_rev(&c, target, u, p, &lam, &b_u, &b_p);
+                    let (du_ref, dp_ref) = rev(&c, target, u, p, &lam);
+                    assert_close(&du, &du_ref, &format!("{name}_rgrad du"));
+                    assert_close(&dp, &dp_ref, &format!("{name}_rgrad dp"));
+                    let expect_u = fd(|u, p| rev(&c, target, u, p, &lam).0, u, p, &b_u, &b_p);
+                    let expect_p = fd(|u, p| rev(&c, target, u, p, &lam).1, u, p, &b_u, &b_p);
+                    assert_close(&du_t, &expect_u, &format!("{name}_rgrad_grad du_t"));
+                    assert_close(&dp_t, &expect_p, &format!("{name}_rgrad_grad dp_t"));
+
+                    // sens forward-over-reverse
+                    let (dp_s, dp_s_t) = fwd_srev(&c, target, u, p, &lam, &b_u, &b_p);
+                    assert_close(&dp_s, &srgrad(&c, target, u, p, &lam), name);
+                    assert_close(&dp_s_t, &expect_p, &format!("{name}_srgrad_grad dp_t"));
+
+                    // symmetry: lam . H[a, b] == a . (d/db J^T lam)
+                    let lhs = dot(&lam, &second);
+                    let rhs = dot(&a_u, &du_t) + dot(&a_p, &dp_t);
+                    assert!(
+                        (lhs - rhs).abs() <= 1e-8 * (1.0 + lhs.abs()),
+                        "{name} symmetry: {lhs} != {rhs}"
+                    );
                 }
-                for j in 0..np {
-                    let mut e = vec![0.0; np];
-                    e[j] = 1.0;
-                    let jv = fwd(&c, target, u, p, &vec![0.0; nu], &e);
-                    let expect = dot(&lam, &jv);
-                    assert_close(&[dp_ref[j]], &[expect], &format!("{name}_rgrad dp[{j}]"));
-                }
 
-                // forward-over-forward vs finite differences of forward
-                let (first, second) = fwd_fwd(&c, target, u, p, &a_u, &a_p, &b_u, &b_p);
-                assert_close(&first, &fwd(&c, target, u, p, &a_u, &a_p), name);
-                let expect = fd(|u, p| fwd(&c, target, u, p, &a_u, &a_p), u, p, &b_u, &b_p);
-                assert_close(&second, &expect, &format!("{name}_grad_grad"));
-
-                // symmetry: H[a, b] == H[b, a]
-                let (_, second_swap) = fwd_fwd(&c, target, u, p, &b_u, &b_p, &a_u, &a_p);
-                assert_close(&second_swap, &second, &format!("{name}_grad_grad swap"));
-
-                // forward-over-reverse vs finite differences of reverse
-                let ((du, dp), (du_t, dp_t)) = fwd_rev(&c, target, u, p, &lam, &b_u, &b_p);
-                let (du_ref, dp_ref) = rev(&c, target, u, p, &lam);
-                assert_close(&du, &du_ref, &format!("{name}_rgrad du"));
-                assert_close(&dp, &dp_ref, &format!("{name}_rgrad dp"));
-                let expect_u = fd(|u, p| rev(&c, target, u, p, &lam).0, u, p, &b_u, &b_p);
-                let expect_p = fd(|u, p| rev(&c, target, u, p, &lam).1, u, p, &b_u, &b_p);
-                assert_close(&du_t, &expect_u, &format!("{name}_rgrad_grad du_t"));
-                assert_close(&dp_t, &expect_p, &format!("{name}_rgrad_grad dp_t"));
-
-                // sens forward-over-reverse
-                let (dp_s, dp_s_t) = fwd_srev(&c, target, u, p, &lam, &b_u, &b_p);
-                assert_close(&dp_s, &srev(&c, target, u, p, &lam), name);
-                assert_close(&dp_s_t, &expect_p, &format!("{name}_srgrad_grad dp_t"));
-
-                // symmetry: lam . H[a, b] == a . (d/db J^T lam)
+                // initial state (depends on the inputs only)
+                let lam = direction(nu, 0.9);
+                let zeros_u = vec![0.0; nu];
+                let (first, second) = fwd_fwd_u0(&c, p, &a_p, &b_p);
+                assert_close(&first, &fwd_u0(&c, p, &a_p), "set_u0_grad");
+                let expect = fd(|_, p| fwd_u0(&c, p, &a_p), u, p, &zeros_u, &b_p);
+                assert_close(&second, &expect, "set_u0_grad_grad");
+                let (dp, dp_t) = fwd_rev_u0(&c, p, &lam, &b_p);
+                assert_close(&dp, &rev_u0(&c, p, &lam), "set_u0_rgrad");
+                let expect = fd(|_, p| rev_u0(&c, p, &lam), u, p, &zeros_u, &b_p);
+                assert_close(&dp_t, &expect, "set_u0_rgrad_grad");
                 let lhs = dot(&lam, &second);
-                let rhs = dot(&a_u, &du_t) + dot(&a_p, &dp_t);
+                let rhs = dot(&a_p, &dp_t);
                 assert!(
                     (lhs - rhs).abs() <= 1e-8 * (1.0 + lhs.abs()),
-                    "{name} symmetry: {lhs} != {rhs}"
+                    "set_u0 symmetry: {lhs} != {rhs}"
                 );
             }
-
-            // initial state (depends on the inputs only)
-            let lam = direction(nu, 0.9);
-            let zeros_u = vec![0.0; nu];
-            let (first, second) = fwd_fwd_u0(&c, p, &a_p, &b_p);
-            assert_close(&first, &fwd_u0(&c, p, &a_p), "set_u0_grad");
-            let expect = fd(|_, p| fwd_u0(&c, p, &a_p), u, p, &zeros_u, &b_p);
-            assert_close(&second, &expect, "set_u0_grad_grad");
-            let (dp, dp_t) = fwd_rev_u0(&c, p, &lam, &b_p);
-            assert_close(&dp, &rev_u0(&c, p, &lam), "set_u0_rgrad");
-            let expect = fd(|_, p| rev_u0(&c, p, &lam), u, p, &zeros_u, &b_p);
-            assert_close(&dp_t, &expect, "set_u0_rgrad_grad");
-            let lhs = dot(&lam, &second);
-            let rhs = dot(&a_p, &dp_t);
-            assert!(
-                (lhs - rhs).abs() <= 1e-8 * (1.0 + lhs.abs()),
-                "set_u0 symmetry: {lhs} != {rhs}"
-            );
         }
 
         #[test]
         fn second_order_logistic() {
-            second_order_check(LOGISTIC, &[0.4], &[1.2, 2.5]);
+            second_order_check(LOGISTIC, &[0.4], &[1.2, 2.5], &[0]);
         }
 
         #[test]
         fn second_order_robertson() {
-            second_order_check(ROBERTSON, &[0.9, 1e-3, 0.1], &[0.04, 1e4, 3e7]);
+            second_order_check(ROBERTSON, &[0.9, 1e-3, 0.1], &[0.04, 1e4, 3e7], &[0]);
         }
 
         #[test]
         fn second_order_nonlinear_data() {
-            second_order_check(NONLINEAR_DATA, &[0.7, -0.4], &[0.8, 1.3]);
+            second_order_check(NONLINEAR_DATA, &[0.7, -0.4], &[0.8, 1.3], &[0]);
         }
 
         // reset and stop functions, nonlinear in the state, the inputs and an
@@ -5084,22 +5422,66 @@ mod tests {
 
         #[test]
         fn second_order_reset_stop() {
-            let c = compile(RESET_STOP, true, CompilerMode::SingleThreaded).unwrap();
+            let c = compile::<crate::LlvmModule>(RESET_STOP, true, CompilerMode::SingleThreaded)
+                .unwrap();
             assert!(c.has_reset());
             assert_eq!(c.number_of_stop, 2);
-            second_order_check(RESET_STOP, &[0.7, -0.4], &[0.8, 1.3]);
+            second_order_check(RESET_STOP, &[0.7, -0.4], &[0.8, 1.3], &[0]);
+        }
+
+        // The compiled code reads a tensor back from data if the index is `N`, or if the
+        // tensor is calculated in a different loop.
+        #[test]
+        fn second_order_model_index_input_tensor() {
+            let text = "
+                in_i { a = 1, b = 3 }
+                r_i { a, b }
+                u_i { y = 1 }
+                F_i { r_i[N] * y }
+                reset_i { r_i[N] * y * y }
+                stop_i { r_i[N] * y - 2 }
+                out_i { r_i[N] * y, y }
+            ";
+            second_order_check(text, &[0.7], &[0.8, 1.3], &[0, 1]);
+        }
+
+        #[test]
+        fn second_order_model_index_nonlinear_tensor() {
+            let text = "
+                in_i { a = 1, b = 3 }
+                r_i { a * b, exp(b) }
+                u_i { y = r_i[N] * r_i[N] }
+                F_i { r_i[N] * r_i[N] * y }
+                reset_i { r_i[N] * r_i[N] * y * y }
+                stop_i { r_i[N] * r_i[N] * y - 2 }
+                out_i { r_i[N] * r_i[N] * y, sin(y) }
+            ";
+            second_order_check(text, &[0.7], &[0.8, 1.3], &[0, 1]);
+        }
+
+        #[test]
+        fn second_order_model_index_state_tensor() {
+            second_order_check(STATE_TENSOR, &[0.7], &[0.8, 1.3], &[0, 1]);
+        }
+
+        #[test]
+        fn second_order_tensor_in_other_loop() {
+            second_order_check(&loop_text(20), &direction(20, 0.4), &[0.8, 1.3], &[0]);
         }
 
         #[test]
         fn second_order_not_compiled_by_default() {
-            let c = compile(LOGISTIC, false, CompilerMode::SingleThreaded).unwrap();
+            let c = compile::<crate::LlvmModule>(LOGISTIC, false, CompilerMode::SingleThreaded)
+                .unwrap();
             assert!(!c.supports_second_order_autodiff());
         }
 
         #[test]
         #[should_panic(expected = "module does not support second-order autograd")]
         fn second_order_not_compiled_panics() {
-            let c = compile(LOGISTIC, false, CompilerMode::SingleThreaded).unwrap();
+            let c = compile::<crate::LlvmModule>(LOGISTIC, false, CompilerMode::SingleThreaded)
+                .unwrap();
+            let c = Case { c, n: 0 };
             fwd_fwd(
                 &c,
                 Target::Rhs,
@@ -5114,9 +5496,10 @@ mod tests {
 
         #[test]
         fn second_order_threaded_is_error() {
-            let err = compile(ROBERTSON, true, CompilerMode::MultiThreaded(Some(2)))
-                .err()
-                .expect("threaded second-order compile must fail");
+            let err =
+                compile::<crate::LlvmModule>(ROBERTSON, true, CompilerMode::MultiThreaded(Some(2)))
+                    .err()
+                    .expect("threaded second-order compile must fail");
             assert!(err
                 .to_string()
                 .contains("second-order autodiff is not supported for multi-threaded models"));
@@ -5145,7 +5528,7 @@ mod tests {
         )
         .unwrap();
         assert!(!c.supports_second_order_autodiff());
-        let data = c.get_new_data();
+        let mut data = c.get_new_data();
         let mut data_t = c.get_new_data();
         let mut ddata = c.get_new_data();
         let mut ddata_t = c.get_new_data();
@@ -5158,7 +5541,7 @@ mod tests {
             &[1.0],
             &[1.0],
             &[0.0],
-            &data,
+            &mut data,
             &mut data_t,
             &mut ddata,
             &mut ddata_t,

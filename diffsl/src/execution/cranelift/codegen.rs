@@ -51,6 +51,15 @@ pub struct CraneliftModule<M: Module> {
 pub type CraneliftJitModule = CraneliftModule<JITModule>;
 pub type CraneliftObjectModule = CraneliftModule<ObjectModule>;
 
+/// The tensors that the `calc_out`, `calc_stop` and `reset` functions and their gradients compute
+fn time_and_state_defns<'m>(model: &'m DiscreteModel<'_>) -> impl Iterator<Item = &'m Tensor<'m>> {
+    model
+        .time_dep_defns()
+        .iter()
+        .chain(model.state_dep_defns())
+        .chain(model.state_dep_post_f_defns())
+}
+
 impl<M: Module> CraneliftModule<M> {
     fn declare_function(&mut self, name: &str) -> Result<FuncId> {
         // Next, declare the function to jit. Functions must be declared
@@ -233,6 +242,7 @@ impl<M: Module> CraneliftModule<M> {
             let mut codegen = CraneliftCodeGen::new(self, model, arg_names, arg_types);
 
             if let Some(out) = model.out() {
+                codegen.jit_compile_tensors(time_and_state_defns(model), true)?;
                 codegen.jit_compile_tensor(out, None, true)?;
             }
             codegen.builder.ins().return_(&[]);
@@ -268,20 +278,10 @@ impl<M: Module> CraneliftModule<M> {
         {
             let mut codegen = CraneliftCodeGen::new(self, model, arg_names, arg_types);
 
-            // calculate time dependant definitions
-            let mut nbarrier = 0;
-            for tensor in model.time_dep_defns() {
-                codegen.jit_compile_tensor(tensor, None, true)?;
-                codegen.jit_compile_call_barrier(nbarrier);
-                nbarrier += 1;
-            }
-
-            // TODO: could split state dep defns into before and after F
-            for a in model.state_dep_defns() {
-                codegen.jit_compile_tensor(a, None, true)?;
-                codegen.jit_compile_call_barrier(nbarrier);
-                nbarrier += 1;
-            }
+            codegen.jit_compile_tensors(
+                model.time_dep_defns().iter().chain(model.state_dep_defns()),
+                true,
+            )?;
 
             // F
             let res = *codegen.variables.get("drr").unwrap();
@@ -320,24 +320,7 @@ impl<M: Module> CraneliftModule<M> {
             let mut codegen = CraneliftCodeGen::new(self, model, arg_names, arg_types);
 
             if let Some(reset) = model.reset() {
-                let mut nbarrier = 0;
-                for tensor in model.time_dep_defns() {
-                    codegen.jit_compile_tensor(tensor, None, true)?;
-                    codegen.jit_compile_call_barrier(nbarrier);
-                    nbarrier += 1;
-                }
-
-                for tensor in model.state_dep_defns() {
-                    codegen.jit_compile_tensor(tensor, None, true)?;
-                    codegen.jit_compile_call_barrier(nbarrier);
-                    nbarrier += 1;
-                }
-
-                for tensor in model.state_dep_post_f_defns() {
-                    codegen.jit_compile_tensor(tensor, None, true)?;
-                    codegen.jit_compile_call_barrier(nbarrier);
-                    nbarrier += 1;
-                }
+                codegen.jit_compile_tensors(time_and_state_defns(model), true)?;
 
                 let dreset_ptr = *codegen.variables.get("dreset").unwrap();
                 codegen.jit_compile_tensor(reset, Some(dreset_ptr), true)?;
@@ -380,24 +363,7 @@ impl<M: Module> CraneliftModule<M> {
             let mut codegen = CraneliftCodeGen::new(self, model, arg_names, arg_types);
 
             if let Some(stop) = model.stop() {
-                let mut nbarrier = 0;
-                for tensor in model.time_dep_defns() {
-                    codegen.jit_compile_tensor(tensor, None, true)?;
-                    codegen.jit_compile_call_barrier(nbarrier);
-                    nbarrier += 1;
-                }
-
-                for tensor in model.state_dep_defns() {
-                    codegen.jit_compile_tensor(tensor, None, true)?;
-                    codegen.jit_compile_call_barrier(nbarrier);
-                    nbarrier += 1;
-                }
-
-                for tensor in model.state_dep_post_f_defns() {
-                    codegen.jit_compile_tensor(tensor, None, true)?;
-                    codegen.jit_compile_call_barrier(nbarrier);
-                    nbarrier += 1;
-                }
+                codegen.jit_compile_tensors(time_and_state_defns(model), true)?;
 
                 let droot_ptr = *codegen.variables.get("droot").unwrap();
                 codegen.jit_compile_tensor(stop, Some(droot_ptr), true)?;
@@ -458,13 +424,7 @@ impl<M: Module> CraneliftModule<M> {
             let mut codegen = CraneliftCodeGen::new(self, model, arg_names, arg_types);
 
             if constants_use_jit {
-                let mut nbarrier = 0;
-                #[allow(clippy::explicit_counter_loop)]
-                for a in model.constant_defns() {
-                    codegen.jit_compile_tensor(a, None, false)?;
-                    codegen.jit_compile_call_barrier(nbarrier);
-                    nbarrier += 1;
-                }
+                codegen.jit_compile_tensors(model.constant_defns(), false)?;
             }
             // Emit the return instruction.
             codegen.builder.ins().return_(&[]);
@@ -487,13 +447,7 @@ impl<M: Module> CraneliftModule<M> {
         {
             let mut codegen = CraneliftCodeGen::new(self, model, arg_names, arg_types);
 
-            let mut nbarrier = 0;
-            #[allow(clippy::explicit_counter_loop)]
-            for a in model.input_dep_defns() {
-                codegen.jit_compile_tensor(a, None, true)?;
-                codegen.jit_compile_call_barrier(nbarrier);
-                nbarrier += 1;
-            }
+            codegen.jit_compile_tensors(model.input_dep_defns(), true)?;
 
             codegen.jit_compile_tensor(
                 model.state(),
@@ -666,13 +620,7 @@ impl<M: Module> CraneliftModule<M> {
         {
             let mut codegen = CraneliftCodeGen::new(self, model, arg_names, arg_types);
 
-            let mut nbarrier = 0;
-            #[allow(clippy::explicit_counter_loop)]
-            for a in model.input_dep_defns() {
-                codegen.jit_compile_tensor(a, None, false)?;
-                codegen.jit_compile_call_barrier(nbarrier);
-                nbarrier += 1;
-            }
+            codegen.jit_compile_tensors(model.input_dep_defns(), false)?;
 
             codegen.jit_compile_tensor(
                 model.state(),
@@ -702,25 +650,7 @@ impl<M: Module> CraneliftModule<M> {
             let mut codegen = CraneliftCodeGen::new(self, model, arg_names, arg_types);
 
             if let Some(out) = model.out() {
-                // calculate time dependant definitions
-                let mut nbarrier = 0;
-                for tensor in model.time_dep_defns() {
-                    codegen.jit_compile_tensor(tensor, None, false)?;
-                    codegen.jit_compile_call_barrier(nbarrier);
-                    nbarrier += 1;
-                }
-
-                // calculate state dependant definitions
-                for a in model.state_dep_defns() {
-                    codegen.jit_compile_tensor(a, None, false)?;
-                    codegen.jit_compile_call_barrier(nbarrier);
-                    nbarrier += 1;
-                }
-                for a in model.state_dep_post_f_defns() {
-                    codegen.jit_compile_tensor(a, None, false)?;
-                    codegen.jit_compile_call_barrier(nbarrier);
-                    nbarrier += 1;
-                }
+                codegen.jit_compile_tensors(time_and_state_defns(model), false)?;
 
                 codegen.jit_compile_tensor(out, None, false)?;
             }
@@ -745,25 +675,7 @@ impl<M: Module> CraneliftModule<M> {
             let mut codegen = CraneliftCodeGen::new(self, model, arg_names, arg_types);
 
             if let Some(stop) = model.stop() {
-                // calculate time dependant definitions
-                let mut nbarrier = 0;
-                for tensor in model.time_dep_defns() {
-                    codegen.jit_compile_tensor(tensor, None, false)?;
-                    codegen.jit_compile_call_barrier(nbarrier);
-                    nbarrier += 1;
-                }
-
-                // calculate state dependant definitions
-                for a in model.state_dep_defns() {
-                    codegen.jit_compile_tensor(a, None, false)?;
-                    codegen.jit_compile_call_barrier(nbarrier);
-                    nbarrier += 1;
-                }
-                for a in model.state_dep_post_f_defns() {
-                    codegen.jit_compile_tensor(a, None, false)?;
-                    codegen.jit_compile_call_barrier(nbarrier);
-                    nbarrier += 1;
-                }
+                codegen.jit_compile_tensors(time_and_state_defns(model), false)?;
 
                 let root = *codegen.variables.get("root").unwrap();
                 codegen.jit_compile_tensor(stop, Some(root), false)?;
@@ -788,23 +700,7 @@ impl<M: Module> CraneliftModule<M> {
             let mut codegen = CraneliftCodeGen::new(self, model, arg_names, arg_types);
 
             if let Some(reset) = model.reset() {
-                let mut nbarrier = 0;
-                for tensor in model.time_dep_defns() {
-                    codegen.jit_compile_tensor(tensor, None, false)?;
-                    codegen.jit_compile_call_barrier(nbarrier);
-                    nbarrier += 1;
-                }
-
-                for tensor in model.state_dep_defns() {
-                    codegen.jit_compile_tensor(tensor, None, false)?;
-                    codegen.jit_compile_call_barrier(nbarrier);
-                    nbarrier += 1;
-                }
-                for tensor in model.state_dep_post_f_defns() {
-                    codegen.jit_compile_tensor(tensor, None, false)?;
-                    codegen.jit_compile_call_barrier(nbarrier);
-                    nbarrier += 1;
-                }
+                codegen.jit_compile_tensors(time_and_state_defns(model), false)?;
 
                 let reset_ptr = *codegen.variables.get("reset").unwrap();
                 codegen.jit_compile_tensor(reset, Some(reset_ptr), false)?;
@@ -828,20 +724,11 @@ impl<M: Module> CraneliftModule<M> {
         {
             let mut codegen = CraneliftCodeGen::new(self, model, arg_names, arg_types);
 
-            // calculate time dependant definitions
-            let mut nbarrier = 0;
-            for tensor in model.time_dep_defns() {
-                codegen.jit_compile_tensor(tensor, None, false)?;
-                codegen.jit_compile_call_barrier(nbarrier);
-                nbarrier += 1;
-            }
-
             // TODO: could split state dep defns into before and after F
-            for a in model.state_dep_defns() {
-                codegen.jit_compile_tensor(a, None, false)?;
-                codegen.jit_compile_call_barrier(nbarrier);
-                nbarrier += 1;
-            }
+            codegen.jit_compile_tensors(
+                model.time_dep_defns().iter().chain(model.state_dep_defns()),
+                false,
+            )?;
 
             // F
             let res = *codegen.variables.get("rr").unwrap();
@@ -867,19 +754,13 @@ impl<M: Module> CraneliftModule<M> {
 
             // only put code in this function if we have a state_dot and lhs
             if model.state_dot().is_some() && model.lhs().is_some() {
-                // calculate time dependant definitions
-                let mut nbarrier = 0;
-                for tensor in model.time_dep_defns() {
-                    codegen.jit_compile_tensor(tensor, None, false)?;
-                    codegen.jit_compile_call_barrier(nbarrier);
-                    nbarrier += 1;
-                }
-
-                for a in model.dstate_dep_defns() {
-                    codegen.jit_compile_tensor(a, None, false)?;
-                    codegen.jit_compile_call_barrier(nbarrier);
-                    nbarrier += 1;
-                }
+                codegen.jit_compile_tensors(
+                    model
+                        .time_dep_defns()
+                        .iter()
+                        .chain(model.dstate_dep_defns()),
+                    false,
+                )?;
 
                 // mass
                 let lhs = model.lhs().unwrap();
@@ -1921,6 +1802,24 @@ impl<'ctx, M: Module> CraneliftCodeGen<'ctx, M> {
                 }
             }
         }
+    }
+
+    /// Compile the tensors into `data`, with a barrier after each tensor. If `with_tangent`, the
+    /// tangent of each tensor follows its primal, because the tangents of the later tensors read
+    /// the primal values.
+    fn jit_compile_tensors<'t>(
+        &mut self,
+        tensors: impl IntoIterator<Item = &'t Tensor<'t>>,
+        with_tangent: bool,
+    ) -> Result<()> {
+        for (nbarrier, tensor) in (0i64..).zip(tensors) {
+            self.jit_compile_tensor(tensor, None, false)?;
+            if with_tangent {
+                self.jit_compile_tensor(tensor, None, true)?;
+            }
+            self.jit_compile_call_barrier(nbarrier);
+        }
+        Ok(())
     }
 
     fn jit_compile_tensor(

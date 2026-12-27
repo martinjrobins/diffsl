@@ -46,5 +46,5 @@ fn test_dfn_model_initialization<M: CodegenModuleJit + CodegenModuleCompile>() {
     println!("Computing rhs grad...");
     // flush stdout to ensure the print appears before any potential panic
     std::io::stdout().flush().unwrap();
-    compiler.rhs_grad(t, &u, &v, &data, &mut ddata, &rr, &mut drr);
+    compiler.rhs_grad(t, &u, &v, &mut data, &mut ddata, &rr, &mut drr);
 }

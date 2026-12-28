@@ -6,6 +6,7 @@ use super::{
         JitFunctions, JitGetTensorFunctions, JitGradFunctions, JitGradGradFunctions,
         JitGradRFunctions, JitRevGradGradFunctions, JitSensGradFunctions, JitSensRevGradFunctions,
     },
+    lanes::{LaneArg, Lanes, SendPtrs},
     module::{CodegenModule, CodegenModuleCompile, CodegenModuleJit, CodegenModuleLink},
 };
 use crate::{discretise::DiscreteModel, execution::scalar::Scalar, parser::parse_ds_string};
@@ -47,12 +48,31 @@ pub struct Compiler<M: CodegenModule, T: Scalar> {
     data_size: usize,
     has_mass: bool,
     has_reset: bool,
+    /// `thread_dim` threads, that split one lane
     #[cfg(feature = "rayon")]
     thread_pool: Option<ThreadPool>,
     #[cfg(not(feature = "rayon"))]
     thread_pool: Option<()>,
     thread_lock: Option<std::sync::Mutex<()>>,
+    /// The thread budget, that runs lanes in parallel: `thread_pool` if it has the whole budget,
+    /// else this pool, built at the first call that needs it, so that a broadcast to
+    /// `thread_pool` wakes no idle threads
+    #[cfg(feature = "rayon")]
+    lane_pool: std::sync::OnceLock<ThreadPool>,
+    #[cfg(feature = "rayon")]
+    num_threads: usize,
+    lanes_per_task: usize,
     _module: M,
+}
+
+/// The lane length of an arg: one of the model's dimensions.
+#[derive(Clone, Copy)]
+enum ArgKind {
+    State,
+    Stop,
+    Out,
+    Data,
+    Inputs,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -63,29 +83,49 @@ pub enum CompilerMode {
 }
 
 impl CompilerMode {
-    /// number of threads to use
-    /// prefer the number of threads specified by the user (RAYON_NUM_THREADS)
-    /// if not specified, use the number of available threads
-    /// don't use more threads than the number of states
-    pub fn thread_dim(&self, number_of_states: usize) -> usize {
+    /// The thread budget: `n`, else RAYON_NUM_THREADS, else the number of available threads.
+    fn num_threads(&self) -> usize {
         match self {
-            CompilerMode::MultiThreaded(Some(n)) => min(*n, number_of_states),
+            CompilerMode::MultiThreaded(Some(n)) => (*n).max(1),
             CompilerMode::MultiThreaded(None) => {
                 let num_cpus = std::thread::available_parallelism()
                     .unwrap_or(NonZero::new(1).unwrap())
                     .get();
-                let thread_dim = std::env::var("RAYON_NUM_THREADS")
+                std::env::var("RAYON_NUM_THREADS")
                     .unwrap_or_else(|_| num_cpus.to_string())
                     .parse::<usize>()
                     .unwrap()
-                    .max(1);
-                let max_threads = (number_of_states / 10).max(1);
-                min(thread_dim, max_threads)
+                    .max(1)
             }
+            CompilerMode::SingleThreaded => 1,
+        }
+    }
+
+    /// The most threads that split one lane of `lane_work` ([DiscreteModel::rhs_work]): `n`, or
+    /// with `None`, threads of 25000 work each. Codegen emits barriers only if this is above 1.
+    pub fn thread_dim(&self, lane_work: usize) -> usize {
+        match self {
+            CompilerMode::MultiThreaded(Some(_)) => min(self.num_threads(), lane_work).max(1),
+            CompilerMode::MultiThreaded(None) => {
+                min(self.num_threads(), (lane_work / SPLIT_GRAIN).max(1))
+            }
+            CompilerMode::SingleThreaded => 1,
+        }
+    }
+
+    /// The fewest lanes that a thread runs in parallel with the others.
+    fn lanes_per_task(&self, lane_work: usize) -> usize {
+        match self {
+            CompilerMode::MultiThreaded(None) => LANE_GRAIN.div_ceil(lane_work.max(1)),
             _ => 1,
         }
     }
 }
+
+/// Work ([DiscreteModel::rhs_work]) per thread that splits a lane, to pay for its barriers.
+const SPLIT_GRAIN: usize = 25_000;
+/// Work per thread that runs lanes in parallel, to pay for waking it.
+const LANE_GRAIN: usize = 20_000;
 
 #[derive(Default)]
 pub struct CompilerOptions {
@@ -130,6 +170,11 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
             has_reset: false,
             thread_pool: None,
             thread_lock: None,
+            #[cfg(feature = "rayon")]
+            lane_pool: std::sync::OnceLock::new(),
+            #[cfg(feature = "rayon")]
+            num_threads: mode.num_threads(),
+            lanes_per_task: 1,
             _module: module,
         };
 
@@ -150,7 +195,16 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         ret.has_reset = has_reset;
         ret.data_size = data_size;
 
-        let thread_dim = mode.thread_dim(number_of_states);
+        let mut lane_work = 0;
+        unsafe { (ret.jit_functions.get_rhs_work)(&mut lane_work) };
+        let lane_work = lane_work as usize;
+        // only a module with barriers can split a lane
+        let thread_dim = if ret.jit_functions.barrier_init.is_some() {
+            mode.thread_dim(lane_work)
+        } else {
+            1
+        };
+        ret.lanes_per_task = mode.lanes_per_task(lane_work);
         #[cfg(feature = "rayon")]
         let (thread_pool, thread_lock) = if thread_dim > 1 {
             (
@@ -356,41 +410,101 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         f(0, 1);
     }
 
-    fn check_arg_len(&self, arg: &[T], expected_len: usize, name: &str) {
-        if arg.len() != expected_len {
-            panic!(
-                "Expected arg {} has len {}, got {}",
-                name,
-                expected_len,
-                arg.len()
-            );
+    fn arg<'a>(&self, arg: &'a [T], kind: ArgKind, name: &'static str) -> LaneArg<'a, T> {
+        let lane_len = match kind {
+            ArgKind::State => self.number_of_states,
+            ArgKind::Stop => self.number_of_stop,
+            ArgKind::Out => self.number_of_outputs,
+            ArgKind::Data => self.data_size,
+            ArgKind::Inputs => self.number_of_parameters,
+        };
+        LaneArg::new(arg, lane_len, name)
+    }
+
+    fn state<'a>(&self, arg: &'a [T], name: &'static str) -> LaneArg<'a, T> {
+        self.arg(arg, ArgKind::State, name)
+    }
+
+    fn stop<'a>(&self, arg: &'a [T], name: &'static str) -> LaneArg<'a, T> {
+        self.arg(arg, ArgKind::Stop, name)
+    }
+
+    fn out<'a>(&self, arg: &'a [T], name: &'static str) -> LaneArg<'a, T> {
+        self.arg(arg, ArgKind::Out, name)
+    }
+
+    fn data<'a>(&self, arg: &'a [T], name: &'static str) -> LaneArg<'a, T> {
+        self.arg(arg, ArgKind::Data, name)
+    }
+
+    fn inputs<'a>(&self, arg: &'a [T], name: &'static str) -> LaneArg<'a, T> {
+        self.arg(arg, ArgKind::Inputs, name)
+    }
+
+    /// Calls `f` once per batch lane with each arg's pointer at the lane that feeds it (see
+    /// [crate::execution::lanes]). Lanes run in parallel, each on one thread, if that uses at least
+    /// as many threads as splitting a lane; otherwise serially, each split unless
+    /// `threaded == false`.
+    fn for_each_lane<const N: usize>(
+        &self,
+        args: [LaneArg<'_, T>; N],
+        threaded: bool,
+        f: impl Fn([*mut T; N], u32, u32) + Sync + Send,
+    ) {
+        let lanes = Lanes::new(&args.map(|a| a.shape()));
+        let base = SendPtrs(args.map(|a| a.ptr));
+        let run_lane = |l: usize, threaded: bool| {
+            let base = base.get();
+            let ptrs = SendPtrs(std::array::from_fn(|i| unsafe {
+                base[i].add(lanes.offset(i, l))
+            }));
+            if threaded {
+                self.with_threading(|i, dim| f(ptrs.get(), i, dim));
+            } else {
+                f(ptrs.get(), 0, 1);
+            }
+        };
+        #[cfg(feature = "rayon")]
+        {
+            use rayon::prelude::*;
+            let nchunks = lanes.nchunks();
+            let across = self
+                .num_threads
+                .min(nchunks)
+                .min(lanes.nlanes().div_ceil(self.lanes_per_task));
+            let split = self
+                .thread_pool
+                .as_ref()
+                .map_or(1, |p| p.current_num_threads());
+            // unthreaded functions (inputs) are too cheap to run lanes in parallel
+            if threaded && across > 1 && across >= split {
+                // with one thread a lane's barriers skip the module's barrier counter, so these
+                // can run beside a threaded call
+                let run_chunk = |c: usize| lanes.chunk(c).for_each(|l| run_lane(l, false));
+                self.lane_pool().install(|| {
+                    (0..nchunks)
+                        .into_par_iter()
+                        .with_min_len(nchunks.div_ceil(across))
+                        .for_each(run_chunk)
+                });
+                return;
+            }
+        }
+        for l in 0..lanes.nlanes() {
+            run_lane(l, threaded);
         }
     }
 
-    fn check_state_len(&self, state: &[T], name: &str) {
-        self.check_arg_len(state, self.number_of_states, name);
-    }
-
-    fn check_stop_len(&self, stop: &[T], name: &str) {
-        self.check_arg_len(stop, self.number_of_stop, name);
-    }
-
-    fn check_data_len(&self, data: &[T], name: &str) {
-        self.check_arg_len(data, self.data_len(), name);
-    }
-
-    fn check_out_len(&self, out: &[T], name: &str) {
-        self.check_arg_len(out, self.number_of_outputs, name);
-    }
-
-    fn check_inputs_len(&self, inputs: &[T], name: &str) {
-        if inputs.len() != self.number_of_parameters {
-            panic!(
-                "Expected arg {} has len {}, got {}",
-                name,
-                self.number_of_parameters,
-                inputs.len()
-            );
+    #[cfg(feature = "rayon")]
+    fn lane_pool(&self) -> &ThreadPool {
+        match &self.thread_pool {
+            Some(pool) if pool.current_num_threads() == self.num_threads => pool,
+            _ => self.lane_pool.get_or_init(|| {
+                ThreadPoolBuilder::new()
+                    .num_threads(self.num_threads)
+                    .build()
+                    .expect("Failed to build the lane thread pool")
+            }),
         }
     }
 
@@ -400,93 +514,91 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         });
     }
 
+    fn sens_grad(&self) -> &JitSensGradFunctions<T> {
+        self.jit_sens_grad_functions
+            .as_ref()
+            .expect("module does not support sens autograd")
+    }
+
+    fn sens_rev_grad(&self) -> &JitSensRevGradFunctions<T> {
+        self.jit_sens_rev_grad_functions
+            .as_ref()
+            .expect("module does not support sens autograd")
+    }
+
+    fn grad_r(&self) -> &JitGradRFunctions<T> {
+        self.jit_grad_r_functions
+            .as_ref()
+            .expect("module does not support reverse autograd")
+    }
+
+    fn assert_has_stop(&self) {
+        if self.number_of_stop == 0 {
+            panic!("Model does not have a stop function");
+        }
+    }
+
     pub fn set_u0(&self, yy: &mut [T], data: &mut [T]) {
-        self.check_state_len(yy, "yy");
-        self.with_threading(|i, dim| unsafe {
-            (self.jit_functions.set_u0)(yy.as_ptr() as *mut T, data.as_ptr() as *mut T, i, dim);
-        });
+        let f = self.jit_functions.set_u0;
+        let args = [
+            self.state(yy, "yy").mutable(),
+            self.data(data, "data").mutable(),
+        ];
+        self.for_each_lane(args, true, |p, i, dim| unsafe { f(p[0], p[1], i, dim) });
     }
 
     /// Writes the computed tensors to `data`, see [Compiler].
     pub fn set_u0_sgrad(&self, yy: &[T], dyy: &mut [T], data: &mut [T], ddata: &mut [T]) {
-        self.check_state_len(yy, "yy");
-        self.check_state_len(dyy, "dyy");
-        self.check_data_len(data, "data");
-        self.check_data_len(ddata, "ddata");
-        self.with_threading(|i, dim| unsafe {
-            (self
-                .jit_sens_grad_functions
-                .as_ref()
-                .expect("module does not support sens autograd")
-                .set_u0_sgrad)(
-                yy.as_ptr(),
-                dyy.as_ptr() as *mut T,
-                data.as_ptr() as *mut T,
-                ddata.as_ptr() as *mut T,
-                i,
-                dim,
-            );
+        let f = self.sens_grad().set_u0_sgrad;
+        let args = [
+            self.state(yy, "yy"),
+            self.state(dyy, "dyy").mutable(),
+            self.data(data, "data").mutable(),
+            self.data(ddata, "ddata").mutable(),
+        ];
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
+            f(p[0], p[1], p[2], p[3], i, dim)
         });
     }
 
     /// Writes the computed tensors to `data`, see [Compiler].
     pub fn set_u0_rgrad(&self, yy: &[T], dyy: &mut [T], data: &mut [T], ddata: &mut [T]) {
-        self.check_state_len(yy, "yy");
-        self.check_state_len(dyy, "dyy");
-        self.check_data_len(data, "data");
-        self.check_data_len(ddata, "ddata");
-        self.with_threading(|i, dim| unsafe {
-            (self
-                .jit_grad_r_functions
-                .as_ref()
-                .expect("module does not support reverse autograd")
-                .set_u0_rgrad)(
-                yy.as_ptr(),
-                dyy.as_ptr() as *mut T,
-                data.as_ptr() as *mut T,
-                ddata.as_ptr() as *mut T,
-                i,
-                dim,
-            );
+        let f = self.grad_r().set_u0_rgrad;
+        let args = [
+            self.state(yy, "yy"),
+            self.state(dyy, "dyy").mutable(),
+            self.data(data, "data").mutable(),
+            self.data(ddata, "ddata").mutable(),
+        ];
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
+            f(p[0], p[1], p[2], p[3], i, dim)
         });
     }
 
     /// Writes the computed tensors to `data`, see [Compiler].
     pub fn set_u0_grad(&self, yy: &[T], dyy: &mut [T], data: &mut [T], ddata: &mut [T]) {
-        self.check_state_len(yy, "yy");
-        self.check_state_len(dyy, "dyy");
-        self.check_data_len(data, "data");
-        self.check_data_len(ddata, "ddata");
-        self.with_threading(|i, dim| {
-            unsafe {
-                (self.jit_grad_functions.set_u0_grad)(
-                    yy.as_ptr(),
-                    dyy.as_ptr() as *mut T,
-                    data.as_ptr() as *mut T,
-                    ddata.as_ptr() as *mut T,
-                    i,
-                    dim,
-                )
-            };
-        })
+        let f = self.jit_grad_functions.set_u0_grad;
+        let args = [
+            self.state(yy, "yy"),
+            self.state(dyy, "dyy").mutable(),
+            self.data(data, "data").mutable(),
+            self.data(ddata, "ddata").mutable(),
+        ];
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
+            f(p[0], p[1], p[2], p[3], i, dim)
+        });
     }
 
     pub fn calc_stop(&self, t: T, yy: &[T], data: &mut [T], stop: &mut [T]) {
-        if self.number_of_stop == 0 {
-            panic!("Model does not have a stop function");
-        }
-        self.check_state_len(yy, "yy");
-        self.check_stop_len(stop, "stop");
-        self.check_data_len(data, "data");
-        self.with_threading(|i, dim| unsafe {
-            (self.jit_functions.calc_stop)(
-                t,
-                yy.as_ptr(),
-                data.as_ptr() as *mut T,
-                stop.as_ptr() as *mut T,
-                i,
-                dim,
-            )
+        self.assert_has_stop();
+        let f = self.jit_functions.calc_stop;
+        let args = [
+            self.state(yy, "yy"),
+            self.data(data, "data").mutable(),
+            self.stop(stop, "stop").mutable(),
+        ];
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
+            f(t, p[0], p[1], p[2], i, dim)
         });
     }
 
@@ -502,27 +614,18 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         stop: &[T],
         dstop: &mut [T],
     ) {
-        if self.number_of_stop == 0 {
-            panic!("Model does not have a stop function");
-        }
-        self.check_state_len(yy, "yy");
-        self.check_state_len(dyy, "dyy");
-        self.check_stop_len(stop, "stop");
-        self.check_stop_len(dstop, "dstop");
-        self.check_data_len(data, "data");
-        self.check_data_len(ddata, "ddata");
-        self.with_threading(|i, dim| unsafe {
-            (self.jit_grad_functions.stop_grad)(
-                t,
-                yy.as_ptr(),
-                dyy.as_ptr(),
-                data.as_ptr() as *mut T,
-                ddata.as_ptr() as *mut T,
-                stop.as_ptr(),
-                dstop.as_ptr() as *mut T,
-                i,
-                dim,
-            )
+        self.assert_has_stop();
+        let f = self.jit_grad_functions.stop_grad;
+        let args = [
+            self.state(yy, "yy"),
+            self.state(dyy, "dyy"),
+            self.data(data, "data").mutable(),
+            self.data(ddata, "ddata").mutable(),
+            self.stop(stop, "stop"),
+            self.stop(dstop, "dstop").mutable(),
+        ];
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
+            f(t, p[0], p[1], p[2], p[3], p[4], p[5], i, dim)
         });
     }
 
@@ -538,31 +641,18 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         stop: &[T],
         dstop: &mut [T],
     ) {
-        if self.number_of_stop == 0 {
-            panic!("Model does not have a stop function");
-        }
-        self.check_state_len(yy, "yy");
-        self.check_state_len(dyy, "dyy");
-        self.check_stop_len(stop, "stop");
-        self.check_stop_len(dstop, "dstop");
-        self.check_data_len(data, "data");
-        self.check_data_len(ddata, "ddata");
-        self.with_threading(|i, dim| unsafe {
-            (self
-                .jit_grad_r_functions
-                .as_ref()
-                .expect("module does not support reverse autograd")
-                .stop_rgrad)(
-                t,
-                yy.as_ptr(),
-                dyy.as_ptr() as *mut T,
-                data.as_ptr() as *mut T,
-                ddata.as_ptr() as *mut T,
-                stop.as_ptr(),
-                dstop.as_ptr() as *mut T,
-                i,
-                dim,
-            )
+        self.assert_has_stop();
+        let f = self.grad_r().stop_rgrad;
+        let args = [
+            self.state(yy, "yy"),
+            self.state(dyy, "dyy").mutable(),
+            self.data(data, "data").mutable(),
+            self.data(ddata, "ddata").mutable(),
+            self.stop(stop, "stop"),
+            self.stop(dstop, "dstop").mutable(),
+        ];
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
+            f(t, p[0], p[1], p[2], p[3], p[4], p[5], i, dim)
         });
     }
 
@@ -576,29 +666,17 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         stop: &[T],
         dstop: &mut [T],
     ) {
-        if self.number_of_stop == 0 {
-            panic!("Model does not have a stop function");
-        }
-        self.check_state_len(yy, "yy");
-        self.check_stop_len(stop, "stop");
-        self.check_stop_len(dstop, "dstop");
-        self.check_data_len(data, "data");
-        self.check_data_len(ddata, "ddata");
-        self.with_threading(|i, dim| unsafe {
-            (self
-                .jit_sens_grad_functions
-                .as_ref()
-                .expect("module does not support sens autograd")
-                .stop_sgrad)(
-                t,
-                yy.as_ptr(),
-                data.as_ptr() as *mut T,
-                ddata.as_ptr() as *mut T,
-                stop.as_ptr(),
-                dstop.as_ptr() as *mut T,
-                i,
-                dim,
-            )
+        self.assert_has_stop();
+        let f = self.sens_grad().stop_sgrad;
+        let args = [
+            self.state(yy, "yy"),
+            self.data(data, "data").mutable(),
+            self.data(ddata, "ddata").mutable(),
+            self.stop(stop, "stop"),
+            self.stop(dstop, "dstop").mutable(),
+        ];
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
+            f(t, p[0], p[1], p[2], p[3], p[4], i, dim)
         });
     }
 
@@ -612,29 +690,17 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         stop: &[T],
         dstop: &mut [T],
     ) {
-        if self.number_of_stop == 0 {
-            panic!("Model does not have a stop function");
-        }
-        self.check_state_len(yy, "yy");
-        self.check_stop_len(stop, "stop");
-        self.check_stop_len(dstop, "dstop");
-        self.check_data_len(data, "data");
-        self.check_data_len(ddata, "ddata");
-        self.with_threading(|i, dim| unsafe {
-            (self
-                .jit_sens_rev_grad_functions
-                .as_ref()
-                .expect("module does not support sens autograd")
-                .stop_rgrad)(
-                t,
-                yy.as_ptr(),
-                data.as_ptr() as *mut T,
-                ddata.as_ptr() as *mut T,
-                stop.as_ptr(),
-                dstop.as_ptr() as *mut T,
-                i,
-                dim,
-            )
+        self.assert_has_stop();
+        let f = self.sens_rev_grad().stop_rgrad;
+        let args = [
+            self.state(yy, "yy"),
+            self.data(data, "data").mutable(),
+            self.data(ddata, "ddata").mutable(),
+            self.stop(stop, "stop"),
+            self.stop(dstop, "dstop").mutable(),
+        ];
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
+            f(t, p[0], p[1], p[2], p[3], p[4], i, dim)
         });
     }
 
@@ -642,19 +708,14 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         if reset.is_empty() {
             return;
         }
-
-        self.check_state_len(yy, "yy");
-        self.check_state_len(reset, "reset");
-        self.check_data_len(data, "data");
-        self.with_threading(|i, dim| unsafe {
-            (self.jit_functions.reset)(
-                t,
-                yy.as_ptr(),
-                data.as_ptr() as *mut T,
-                reset.as_ptr() as *mut T,
-                i,
-                dim,
-            )
+        let f = self.jit_functions.reset;
+        let args = [
+            self.state(yy, "yy"),
+            self.data(data, "data").mutable(),
+            self.state(reset, "reset").mutable(),
+        ];
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
+            f(t, p[0], p[1], p[2], i, dim)
         });
     }
 
@@ -673,25 +734,17 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         if dreset.is_empty() {
             return;
         }
-
-        self.check_state_len(yy, "yy");
-        self.check_state_len(dyy, "dyy");
-        self.check_state_len(reset, "reset");
-        self.check_state_len(dreset, "dreset");
-        self.check_data_len(data, "data");
-        self.check_data_len(ddata, "ddata");
-        self.with_threading(|i, dim| unsafe {
-            (self.jit_grad_functions.reset_grad)(
-                t,
-                yy.as_ptr(),
-                dyy.as_ptr(),
-                data.as_ptr() as *mut T,
-                ddata.as_ptr() as *mut T,
-                reset.as_ptr(),
-                dreset.as_ptr() as *mut T,
-                i,
-                dim,
-            )
+        let f = self.jit_grad_functions.reset_grad;
+        let args = [
+            self.state(yy, "yy"),
+            self.state(dyy, "dyy"),
+            self.data(data, "data").mutable(),
+            self.data(ddata, "ddata").mutable(),
+            self.state(reset, "reset"),
+            self.state(dreset, "dreset").mutable(),
+        ];
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
+            f(t, p[0], p[1], p[2], p[3], p[4], p[5], i, dim)
         });
     }
 
@@ -710,29 +763,17 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         if dreset.is_empty() {
             return;
         }
-
-        self.check_state_len(yy, "yy");
-        self.check_state_len(dyy, "dyy");
-        self.check_state_len(reset, "reset");
-        self.check_state_len(dreset, "dreset");
-        self.check_data_len(data, "data");
-        self.check_data_len(ddata, "ddata");
-        self.with_threading(|i, dim| unsafe {
-            (self
-                .jit_grad_r_functions
-                .as_ref()
-                .expect("module does not support reverse autograd")
-                .reset_rgrad)(
-                t,
-                yy.as_ptr(),
-                dyy.as_ptr() as *mut T,
-                data.as_ptr() as *mut T,
-                ddata.as_ptr() as *mut T,
-                reset.as_ptr(),
-                dreset.as_ptr() as *mut T,
-                i,
-                dim,
-            )
+        let f = self.grad_r().reset_rgrad;
+        let args = [
+            self.state(yy, "yy"),
+            self.state(dyy, "dyy").mutable(),
+            self.data(data, "data").mutable(),
+            self.data(ddata, "ddata").mutable(),
+            self.state(reset, "reset"),
+            self.state(dreset, "dreset").mutable(),
+        ];
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
+            f(t, p[0], p[1], p[2], p[3], p[4], p[5], i, dim)
         });
     }
 
@@ -749,27 +790,16 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         if dreset.is_empty() {
             return;
         }
-
-        self.check_state_len(yy, "yy");
-        self.check_state_len(reset, "reset");
-        self.check_state_len(dreset, "dreset");
-        self.check_data_len(data, "data");
-        self.check_data_len(ddata, "ddata");
-        self.with_threading(|i, dim| unsafe {
-            (self
-                .jit_sens_grad_functions
-                .as_ref()
-                .expect("module does not support sens autograd")
-                .reset_sgrad)(
-                t,
-                yy.as_ptr(),
-                data.as_ptr() as *mut T,
-                ddata.as_ptr() as *mut T,
-                reset.as_ptr(),
-                dreset.as_ptr() as *mut T,
-                i,
-                dim,
-            )
+        let f = self.sens_grad().reset_sgrad;
+        let args = [
+            self.state(yy, "yy"),
+            self.data(data, "data").mutable(),
+            self.data(ddata, "ddata").mutable(),
+            self.state(reset, "reset"),
+            self.state(dreset, "dreset").mutable(),
+        ];
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
+            f(t, p[0], p[1], p[2], p[3], p[4], i, dim)
         });
     }
 
@@ -786,43 +816,28 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         if dreset.is_empty() {
             return;
         }
-
-        self.check_state_len(yy, "yy");
-        self.check_state_len(reset, "reset");
-        self.check_state_len(dreset, "dreset");
-        self.check_data_len(data, "data");
-        self.check_data_len(ddata, "ddata");
-        self.with_threading(|i, dim| unsafe {
-            (self
-                .jit_sens_rev_grad_functions
-                .as_ref()
-                .expect("module does not support sens autograd")
-                .reset_rgrad)(
-                t,
-                yy.as_ptr(),
-                data.as_ptr() as *mut T,
-                ddata.as_ptr() as *mut T,
-                reset.as_ptr(),
-                dreset.as_ptr() as *mut T,
-                i,
-                dim,
-            )
+        let f = self.sens_rev_grad().reset_rgrad;
+        let args = [
+            self.state(yy, "yy"),
+            self.data(data, "data").mutable(),
+            self.data(ddata, "ddata").mutable(),
+            self.state(reset, "reset"),
+            self.state(dreset, "dreset").mutable(),
+        ];
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
+            f(t, p[0], p[1], p[2], p[3], p[4], i, dim)
         });
     }
 
     pub fn rhs(&self, t: T, yy: &[T], data: &mut [T], rr: &mut [T]) {
-        self.check_state_len(yy, "yy");
-        self.check_state_len(rr, "rr");
-        self.check_data_len(data, "data");
-        self.with_threading(|i, dim| unsafe {
-            (self.jit_functions.rhs)(
-                t,
-                yy.as_ptr(),
-                data.as_ptr() as *mut T,
-                rr.as_ptr() as *mut T,
-                i,
-                dim,
-            )
+        let f = self.jit_functions.rhs;
+        let args = [
+            self.state(yy, "yy"),
+            self.data(data, "data").mutable(),
+            self.state(rr, "rr").mutable(),
+        ];
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
+            f(t, p[0], p[1], p[2], i, dim)
         });
     }
 
@@ -838,18 +853,14 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         if !self.has_mass {
             panic!("Model does not have a mass function");
         }
-        self.check_state_len(v, "v");
-        self.check_state_len(mv, "mv");
-        self.check_data_len(data, "data");
-        self.with_threading(|i, dim| unsafe {
-            (self.jit_functions.mass)(
-                t,
-                v.as_ptr(),
-                data.as_ptr() as *mut T,
-                mv.as_ptr() as *mut T,
-                i,
-                dim,
-            )
+        let f = self.jit_functions.mass;
+        let args = [
+            self.state(v, "v"),
+            self.data(data, "data").mutable(),
+            self.state(mv, "mv").mutable(),
+        ];
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
+            f(t, p[0], p[1], p[2], i, dim)
         });
     }
 
@@ -873,24 +884,17 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         rr: &[T],
         drr: &mut [T],
     ) {
-        self.check_state_len(yy, "yy");
-        self.check_state_len(dyy, "dyy");
-        self.check_state_len(rr, "rr");
-        self.check_state_len(drr, "drr");
-        self.check_data_len(data, "data");
-        self.check_data_len(ddata, "ddata");
-        self.with_threading(|i, dim| unsafe {
-            (self.jit_grad_functions.rhs_grad)(
-                t,
-                yy.as_ptr(),
-                dyy.as_ptr(),
-                data.as_ptr() as *mut T,
-                ddata.as_ptr() as *mut T,
-                rr.as_ptr(),
-                drr.as_ptr() as *mut T,
-                i,
-                dim,
-            )
+        let f = self.jit_grad_functions.rhs_grad;
+        let args = [
+            self.state(yy, "yy"),
+            self.state(dyy, "dyy"),
+            self.data(data, "data").mutable(),
+            self.data(ddata, "ddata").mutable(),
+            self.state(rr, "rr"),
+            self.state(drr, "drr").mutable(),
+        ];
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
+            f(t, p[0], p[1], p[2], p[3], p[4], p[5], i, dim)
         });
     }
 
@@ -906,57 +910,36 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         rr: &[T],
         drr: &mut [T],
     ) {
-        self.check_state_len(yy, "yy");
-        self.check_state_len(dyy, "dyy");
-        self.check_state_len(rr, "rr");
-        self.check_state_len(drr, "drr");
-        self.check_data_len(data, "data");
-        self.check_data_len(ddata, "ddata");
-        self.with_threading(|i, dim| unsafe {
-            (self
-                .jit_grad_r_functions
-                .as_ref()
-                .expect("module does not support reverse autograd")
-                .rhs_rgrad)(
-                t,
-                yy.as_ptr(),
-                dyy.as_ptr() as *mut T,
-                data.as_ptr() as *mut T,
-                ddata.as_ptr() as *mut T,
-                rr.as_ptr(),
-                drr.as_ptr() as *mut T,
-                i,
-                dim,
-            )
+        let f = self.grad_r().rhs_rgrad;
+        let args = [
+            self.state(yy, "yy"),
+            self.state(dyy, "dyy").mutable(),
+            self.data(data, "data").mutable(),
+            self.data(ddata, "ddata").mutable(),
+            self.state(rr, "rr"),
+            self.state(drr, "drr").mutable(),
+        ];
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
+            f(t, p[0], p[1], p[2], p[3], p[4], p[5], i, dim)
         });
     }
 
     /// Writes the computed tensors to `data`, see [Compiler].
     pub fn mass_rgrad(&self, t: T, dv: &mut [T], data: &mut [T], ddata: &mut [T], dmv: &mut [T]) {
-        self.check_state_len(dv, "dv");
-        self.check_state_len(dmv, "dmv");
-        self.check_data_len(data, "data");
-        self.check_data_len(ddata, "ddata");
+        let f = self.grad_r().mass_rgrad;
         // the function computes the tensors that depend on the primal `v`, so the pointer must be
         // valid. The mass function is linear, so the value has no effect on the result.
         let v = vec![T::zero(); self.number_of_states];
-        self.with_threading(|i, dim| unsafe {
-            (self
-                .jit_grad_r_functions
-                .as_ref()
-                .expect("module does not support reverse autograd")
-                .mass_rgrad)(
-                t,
-                v.as_ptr(),
-                dv.as_ptr() as *mut T,
-                data.as_ptr() as *mut T,
-                ddata.as_ptr() as *mut T,
-                // not read: the result arg is `DupNoNeed`
-                std::ptr::null(),
-                dmv.as_ptr() as *mut T,
-                i,
-                dim,
-            )
+        let args = [
+            self.state(&v, "v"),
+            self.state(dv, "dv").mutable(),
+            self.data(data, "data").mutable(),
+            self.data(ddata, "ddata").mutable(),
+            self.state(dmv, "dmv").mutable(),
+        ];
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
+            // `mv` is not read: the result arg is `DupNoNeed`
+            f(t, p[0], p[1], p[2], p[3], std::ptr::null(), p[4], i, dim)
         });
     }
 
@@ -970,26 +953,16 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         rr: &[T],
         drr: &mut [T],
     ) {
-        self.check_state_len(yy, "yy");
-        self.check_state_len(rr, "rr");
-        self.check_state_len(drr, "drr");
-        self.check_data_len(data, "data");
-        self.check_data_len(ddata, "ddata");
-        self.with_threading(|i, dim| unsafe {
-            (self
-                .jit_sens_grad_functions
-                .as_ref()
-                .expect("module does not support sens autograd")
-                .rhs_sgrad)(
-                t,
-                yy.as_ptr(),
-                data.as_ptr() as *mut T,
-                ddata.as_ptr() as *mut T,
-                rr.as_ptr(),
-                drr.as_ptr() as *mut T,
-                i,
-                dim,
-            )
+        let f = self.sens_grad().rhs_sgrad;
+        let args = [
+            self.state(yy, "yy"),
+            self.data(data, "data").mutable(),
+            self.data(ddata, "ddata").mutable(),
+            self.state(rr, "rr"),
+            self.state(drr, "drr").mutable(),
+        ];
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
+            f(t, p[0], p[1], p[2], p[3], p[4], i, dim)
         });
     }
 
@@ -1003,42 +976,28 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         rr: &[T],
         drr: &mut [T],
     ) {
-        self.check_state_len(yy, "yy");
-        self.check_state_len(rr, "rr");
-        self.check_state_len(drr, "drr");
-        self.check_data_len(data, "data");
-        self.check_data_len(ddata, "ddata");
-        self.with_threading(|i, dim| unsafe {
-            (self
-                .jit_sens_rev_grad_functions
-                .as_ref()
-                .expect("module does not support sens autograd")
-                .rhs_rgrad)(
-                t,
-                yy.as_ptr(),
-                data.as_ptr() as *mut T,
-                ddata.as_ptr() as *mut T,
-                rr.as_ptr(),
-                drr.as_ptr() as *mut T,
-                i,
-                dim,
-            )
+        let f = self.sens_rev_grad().rhs_rgrad;
+        let args = [
+            self.state(yy, "yy"),
+            self.data(data, "data").mutable(),
+            self.data(ddata, "ddata").mutable(),
+            self.state(rr, "rr"),
+            self.state(drr, "drr").mutable(),
+        ];
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
+            f(t, p[0], p[1], p[2], p[3], p[4], i, dim)
         });
     }
 
     pub fn calc_out(&self, t: T, yy: &[T], data: &mut [T], out: &mut [T]) {
-        self.check_state_len(yy, "yy");
-        self.check_data_len(data, "data");
-        self.check_out_len(out, "out");
-        self.with_threading(|i, dim| unsafe {
-            (self.jit_functions.calc_out)(
-                t,
-                yy.as_ptr(),
-                data.as_ptr() as *mut T,
-                out.as_ptr() as *mut T,
-                i,
-                dim,
-            )
+        let f = self.jit_functions.calc_out;
+        let args = [
+            self.state(yy, "yy"),
+            self.data(data, "data").mutable(),
+            self.out(out, "out").mutable(),
+        ];
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
+            f(t, p[0], p[1], p[2], i, dim)
         });
     }
 
@@ -1054,24 +1013,17 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         out: &[T],
         dout: &mut [T],
     ) {
-        self.check_state_len(yy, "yy");
-        self.check_state_len(dyy, "dyy");
-        self.check_data_len(data, "data");
-        self.check_data_len(ddata, "ddata");
-        self.check_out_len(out, "out");
-        self.check_out_len(dout, "dout");
-        self.with_threading(|i, dim| unsafe {
-            (self.jit_grad_functions.calc_out_grad)(
-                t,
-                yy.as_ptr(),
-                dyy.as_ptr(),
-                data.as_ptr() as *mut T,
-                ddata.as_ptr() as *mut T,
-                out.as_ptr(),
-                dout.as_ptr() as *mut T,
-                i,
-                dim,
-            )
+        let f = self.jit_grad_functions.calc_out_grad;
+        let args = [
+            self.state(yy, "yy"),
+            self.state(dyy, "dyy"),
+            self.data(data, "data").mutable(),
+            self.data(ddata, "ddata").mutable(),
+            self.out(out, "out"),
+            self.out(dout, "dout").mutable(),
+        ];
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
+            f(t, p[0], p[1], p[2], p[3], p[4], p[5], i, dim)
         });
     }
 
@@ -1087,28 +1039,17 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         out: &[T],
         dout: &mut [T],
     ) {
-        self.check_state_len(yy, "yy");
-        self.check_state_len(dyy, "dyy");
-        self.check_data_len(data, "data");
-        self.check_data_len(ddata, "ddata");
-        self.check_out_len(out, "out");
-        self.check_out_len(dout, "dout");
-        self.with_threading(|i, dim| unsafe {
-            (self
-                .jit_grad_r_functions
-                .as_ref()
-                .expect("module does not support reverse autograd")
-                .calc_out_rgrad)(
-                t,
-                yy.as_ptr(),
-                dyy.as_ptr() as *mut T,
-                data.as_ptr() as *mut T,
-                ddata.as_ptr() as *mut T,
-                out.as_ptr(),
-                dout.as_ptr() as *mut T,
-                i,
-                dim,
-            )
+        let f = self.grad_r().calc_out_rgrad;
+        let args = [
+            self.state(yy, "yy"),
+            self.state(dyy, "dyy").mutable(),
+            self.data(data, "data").mutable(),
+            self.data(ddata, "ddata").mutable(),
+            self.out(out, "out"),
+            self.out(dout, "dout").mutable(),
+        ];
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
+            f(t, p[0], p[1], p[2], p[3], p[4], p[5], i, dim)
         });
     }
 
@@ -1122,26 +1063,16 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         out: &[T],
         dout: &mut [T],
     ) {
-        self.check_state_len(yy, "yy");
-        self.check_data_len(data, "data");
-        self.check_data_len(ddata, "ddata");
-        self.check_out_len(out, "out");
-        self.check_out_len(dout, "dout");
-        self.with_threading(|i, dim| unsafe {
-            (self
-                .jit_sens_grad_functions
-                .as_ref()
-                .expect("module does not support sens autograd")
-                .calc_out_sgrad)(
-                t,
-                yy.as_ptr(),
-                data.as_ptr() as *mut T,
-                ddata.as_ptr() as *mut T,
-                out.as_ptr(),
-                dout.as_ptr() as *mut T,
-                i,
-                dim,
-            )
+        let f = self.sens_grad().calc_out_sgrad;
+        let args = [
+            self.state(yy, "yy"),
+            self.data(data, "data").mutable(),
+            self.data(ddata, "ddata").mutable(),
+            self.out(out, "out"),
+            self.out(dout, "dout").mutable(),
+        ];
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
+            f(t, p[0], p[1], p[2], p[3], p[4], i, dim)
         });
     }
 
@@ -1155,26 +1086,16 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         out: &[T],
         dout: &mut [T],
     ) {
-        self.check_state_len(yy, "yy");
-        self.check_data_len(data, "data");
-        self.check_data_len(ddata, "ddata");
-        self.check_out_len(out, "out");
-        self.check_out_len(dout, "dout");
-        self.with_threading(|i, dim| unsafe {
-            (self
-                .jit_sens_rev_grad_functions
-                .as_ref()
-                .expect("module does not support sens autograd")
-                .calc_out_rgrad)(
-                t,
-                yy.as_ptr(),
-                data.as_ptr() as *mut T,
-                ddata.as_ptr() as *mut T,
-                out.as_ptr(),
-                dout.as_ptr() as *mut T,
-                i,
-                dim,
-            )
+        let f = self.sens_rev_grad().calc_out_rgrad;
+        let args = [
+            self.state(yy, "yy"),
+            self.data(data, "data").mutable(),
+            self.data(ddata, "ddata").mutable(),
+            self.out(out, "out"),
+            self.out(dout, "dout").mutable(),
+        ];
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
+            f(t, p[0], p[1], p[2], p[3], p[4], i, dim)
         });
     }
 
@@ -1213,16 +1134,24 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         )
     }
 
+    /// `data` holds one lane per batch member, and `inputs` one lane per batch member or a single
+    /// lane for all of them.
     pub fn set_inputs(&self, inputs: &[T], data: &mut [T], model_index: u32) {
-        self.check_inputs_len(inputs, "inputs");
-        self.check_data_len(data, "data");
-        unsafe { (self.jit_functions.set_inputs)(inputs.as_ptr(), data.as_mut_ptr(), model_index) };
+        let f = self.jit_functions.set_inputs;
+        let args = [
+            self.inputs(inputs, "inputs"),
+            self.data(data, "data").mutable(),
+        ];
+        self.for_each_lane(args, false, |p, _, _| unsafe { f(p[0], p[1], model_index) });
     }
 
     pub fn get_inputs(&self, inputs: &mut [T], data: &[T]) {
-        self.check_inputs_len(inputs, "inputs");
-        self.check_data_len(data, "data");
-        unsafe { (self.jit_functions.get_inputs)(inputs.as_mut_ptr(), data.as_ptr()) };
+        let f = self.jit_functions.get_inputs;
+        let args = [
+            self.inputs(inputs, "inputs").mutable(),
+            self.data(data, "data"),
+        ];
+        self.for_each_lane(args, false, |p, _, _| unsafe { f(p[0], p[1]) });
     }
 
     pub fn set_inputs_grad(
@@ -1233,19 +1162,16 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         ddata: &mut [T],
         model_index: u32,
     ) {
-        self.check_inputs_len(inputs, "inputs");
-        self.check_inputs_len(dinputs, "dinputs");
-        self.check_data_len(data, "data");
-        self.check_data_len(ddata, "ddata");
-        unsafe {
-            (self.jit_grad_functions.set_inputs_grad)(
-                inputs.as_ptr(),
-                dinputs.as_ptr(),
-                data.as_ptr(),
-                ddata.as_mut_ptr(),
-                model_index,
-            )
-        };
+        let f = self.jit_grad_functions.set_inputs_grad;
+        let args = [
+            self.inputs(inputs, "inputs"),
+            self.inputs(dinputs, "dinputs"),
+            self.data(data, "data"),
+            self.data(ddata, "ddata").mutable(),
+        ];
+        self.for_each_lane(args, false, |p, _, _| unsafe {
+            f(p[0], p[1], p[2], p[3], model_index)
+        });
     }
 
     pub fn set_inputs_rgrad(
@@ -1256,23 +1182,49 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         ddata: &mut [T],
         model_index: u32,
     ) {
-        self.check_inputs_len(inputs, "inputs");
-        self.check_inputs_len(dinputs, "dinputs");
-        self.check_data_len(data, "data");
-        self.check_data_len(ddata, "ddata");
-        unsafe {
-            (self
-                .jit_grad_r_functions
-                .as_ref()
-                .expect("module does not support reverse autograd")
-                .set_inputs_rgrad)(
-                inputs.as_ptr(),
-                dinputs.as_mut_ptr(),
-                data.as_ptr(),
-                ddata.as_mut_ptr(),
-                model_index,
-            )
-        };
+        let f = self.grad_r().set_inputs_rgrad;
+        let args = [
+            self.inputs(inputs, "inputs"),
+            self.inputs(dinputs, "dinputs").mutable(),
+            self.data(data, "data"),
+            self.data(ddata, "ddata").mutable(),
+        ];
+        self.for_each_lane(args, false, |p, _, _| unsafe {
+            f(p[0], p[1], p[2], p[3], model_index)
+        });
+    }
+
+    /// The args of a second-order function, with the `dyy` args if `dyy` is given and the
+    /// result args of kind `kind`.
+    #[allow(clippy::too_many_arguments)]
+    fn grad_grad_args<'a, const N: usize>(
+        &self,
+        yy: &'a [T],
+        yy_t: &'a [T],
+        dyy: Option<(&'a [T], &'a [T], bool)>,
+        data: &'a [T],
+        data_t: &'a [T],
+        ddata: &'a [T],
+        ddata_t: &'a [T],
+        kind: ArgKind,
+        res: [&'a [T]; 4],
+    ) -> [LaneArg<'a, T>; N] {
+        let mut args = vec![self.state(yy, "yy"), self.state(yy_t, "yy_t")];
+        if let Some((dyy, dyy_t, mutable)) = dyy {
+            let dyy = [self.state(dyy, "dyy"), self.state(dyy_t, "dyy_t")];
+            args.extend(dyy.map(|a| if mutable { a.mutable() } else { a }));
+        }
+        args.extend([
+            self.data(data, "data").mutable(),
+            self.data(data_t, "data_t").mutable(),
+            self.data(ddata, "ddata").mutable(),
+            self.data(ddata_t, "ddata_t").mutable(),
+            self.arg(res[0], kind, "res"),
+            self.arg(res[1], kind, "res_t").mutable(),
+            self.arg(res[2], kind, "dres").mutable(),
+            self.arg(res[3], kind, "dres_t").mutable(),
+        ]);
+        args.try_into().unwrap_or_else(|_| unreachable!())
     }
 
     /// Forward-over-forward derivative of the right-hand side. All tensors are computed again in
@@ -1298,36 +1250,21 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         drr: &mut [T],
         drr_t: &mut [T],
     ) {
-        self.check_state_len(yy, "yy");
-        self.check_state_len(yy_t, "yy_t");
-        self.check_state_len(dyy, "dyy");
-        self.check_state_len(dyy_t, "dyy_t");
-        self.check_data_len(data, "data");
-        self.check_data_len(data_t, "data_t");
-        self.check_data_len(ddata, "ddata");
-        self.check_data_len(ddata_t, "ddata_t");
-        self.check_state_len(rr, "rr");
-        self.check_state_len(rr_t, "rr_t");
-        self.check_state_len(drr, "drr");
-        self.check_state_len(drr_t, "drr_t");
         let f = self.grad_grad_functions().rhs_grad_grad;
-        self.with_threading(|i, dim| unsafe {
+        let args = self.grad_grad_args::<12>(
+            yy,
+            yy_t,
+            Some((dyy, dyy_t, false)),
+            data,
+            data_t,
+            ddata,
+            ddata_t,
+            ArgKind::State,
+            [rr, rr_t, drr, drr_t],
+        );
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(
-                t,
-                yy.as_ptr(),
-                yy_t.as_ptr(),
-                dyy.as_ptr(),
-                dyy_t.as_ptr(),
-                data.as_ptr() as *mut T,
-                data_t.as_ptr() as *mut T,
-                ddata.as_ptr() as *mut T,
-                ddata_t.as_ptr() as *mut T,
-                rr.as_ptr(),
-                rr_t.as_ptr() as *mut T,
-                drr.as_ptr() as *mut T,
-                drr_t.as_ptr() as *mut T,
-                i,
-                dim,
+                t, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], i, dim,
             )
         });
     }
@@ -1356,36 +1293,21 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         drr: &mut [T],
         drr_t: &mut [T],
     ) {
-        self.check_state_len(yy, "yy");
-        self.check_state_len(yy_t, "yy_t");
-        self.check_state_len(dyy, "dyy");
-        self.check_state_len(dyy_t, "dyy_t");
-        self.check_data_len(data, "data");
-        self.check_data_len(data_t, "data_t");
-        self.check_data_len(ddata, "ddata");
-        self.check_data_len(ddata_t, "ddata_t");
-        self.check_state_len(rr, "rr");
-        self.check_state_len(rr_t, "rr_t");
-        self.check_state_len(drr, "drr");
-        self.check_state_len(drr_t, "drr_t");
         let f = self.rev_grad_grad_functions().rhs_rgrad_grad;
-        self.with_threading(|i, dim| unsafe {
+        let args = self.grad_grad_args::<12>(
+            yy,
+            yy_t,
+            Some((&*dyy, &*dyy_t, true)),
+            data,
+            data_t,
+            ddata,
+            ddata_t,
+            ArgKind::State,
+            [rr, rr_t, drr, drr_t],
+        );
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(
-                t,
-                yy.as_ptr(),
-                yy_t.as_ptr(),
-                dyy.as_ptr() as *mut T,
-                dyy_t.as_ptr() as *mut T,
-                data.as_ptr() as *mut T,
-                data_t.as_ptr() as *mut T,
-                ddata.as_ptr() as *mut T,
-                ddata_t.as_ptr() as *mut T,
-                rr.as_ptr(),
-                rr_t.as_ptr() as *mut T,
-                drr.as_ptr() as *mut T,
-                drr_t.as_ptr() as *mut T,
-                i,
-                dim,
+                t, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], i, dim,
             )
         });
     }
@@ -1407,32 +1329,21 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         drr: &mut [T],
         drr_t: &mut [T],
     ) {
-        self.check_state_len(yy, "yy");
-        self.check_state_len(yy_t, "yy_t");
-        self.check_data_len(data, "data");
-        self.check_data_len(data_t, "data_t");
-        self.check_data_len(ddata, "ddata");
-        self.check_data_len(ddata_t, "ddata_t");
-        self.check_state_len(rr, "rr");
-        self.check_state_len(rr_t, "rr_t");
-        self.check_state_len(drr, "drr");
-        self.check_state_len(drr_t, "drr_t");
         let f = self.rev_grad_grad_functions().rhs_srgrad_grad;
-        self.with_threading(|i, dim| unsafe {
+        let args = self.grad_grad_args::<10>(
+            yy,
+            yy_t,
+            None,
+            data,
+            data_t,
+            ddata,
+            ddata_t,
+            ArgKind::State,
+            [rr, rr_t, drr, drr_t],
+        );
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(
-                t,
-                yy.as_ptr(),
-                yy_t.as_ptr(),
-                data.as_ptr() as *mut T,
-                data_t.as_ptr() as *mut T,
-                ddata.as_ptr() as *mut T,
-                ddata_t.as_ptr() as *mut T,
-                rr.as_ptr(),
-                rr_t.as_ptr() as *mut T,
-                drr.as_ptr() as *mut T,
-                drr_t.as_ptr() as *mut T,
-                i,
-                dim,
+                t, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], i, dim,
             )
         });
     }
@@ -1456,36 +1367,21 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         dout: &mut [T],
         dout_t: &mut [T],
     ) {
-        self.check_state_len(yy, "yy");
-        self.check_state_len(yy_t, "yy_t");
-        self.check_state_len(dyy, "dyy");
-        self.check_state_len(dyy_t, "dyy_t");
-        self.check_data_len(data, "data");
-        self.check_data_len(data_t, "data_t");
-        self.check_data_len(ddata, "ddata");
-        self.check_data_len(ddata_t, "ddata_t");
-        self.check_out_len(out, "out");
-        self.check_out_len(out_t, "out_t");
-        self.check_out_len(dout, "dout");
-        self.check_out_len(dout_t, "dout_t");
         let f = self.grad_grad_functions().calc_out_grad_grad;
-        self.with_threading(|i, dim| unsafe {
+        let args = self.grad_grad_args::<12>(
+            yy,
+            yy_t,
+            Some((dyy, dyy_t, false)),
+            data,
+            data_t,
+            ddata,
+            ddata_t,
+            ArgKind::Out,
+            [out, out_t, dout, dout_t],
+        );
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(
-                t,
-                yy.as_ptr(),
-                yy_t.as_ptr(),
-                dyy.as_ptr(),
-                dyy_t.as_ptr(),
-                data.as_ptr() as *mut T,
-                data_t.as_ptr() as *mut T,
-                ddata.as_ptr() as *mut T,
-                ddata_t.as_ptr() as *mut T,
-                out.as_ptr(),
-                out_t.as_ptr() as *mut T,
-                dout.as_ptr() as *mut T,
-                dout_t.as_ptr() as *mut T,
-                i,
-                dim,
+                t, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], i, dim,
             )
         });
     }
@@ -1509,36 +1405,21 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         dout: &mut [T],
         dout_t: &mut [T],
     ) {
-        self.check_state_len(yy, "yy");
-        self.check_state_len(yy_t, "yy_t");
-        self.check_state_len(dyy, "dyy");
-        self.check_state_len(dyy_t, "dyy_t");
-        self.check_data_len(data, "data");
-        self.check_data_len(data_t, "data_t");
-        self.check_data_len(ddata, "ddata");
-        self.check_data_len(ddata_t, "ddata_t");
-        self.check_out_len(out, "out");
-        self.check_out_len(out_t, "out_t");
-        self.check_out_len(dout, "dout");
-        self.check_out_len(dout_t, "dout_t");
         let f = self.rev_grad_grad_functions().calc_out_rgrad_grad;
-        self.with_threading(|i, dim| unsafe {
+        let args = self.grad_grad_args::<12>(
+            yy,
+            yy_t,
+            Some((&*dyy, &*dyy_t, true)),
+            data,
+            data_t,
+            ddata,
+            ddata_t,
+            ArgKind::Out,
+            [out, out_t, dout, dout_t],
+        );
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(
-                t,
-                yy.as_ptr(),
-                yy_t.as_ptr(),
-                dyy.as_ptr() as *mut T,
-                dyy_t.as_ptr() as *mut T,
-                data.as_ptr() as *mut T,
-                data_t.as_ptr() as *mut T,
-                ddata.as_ptr() as *mut T,
-                ddata_t.as_ptr() as *mut T,
-                out.as_ptr(),
-                out_t.as_ptr() as *mut T,
-                dout.as_ptr() as *mut T,
-                dout_t.as_ptr() as *mut T,
-                i,
-                dim,
+                t, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], i, dim,
             )
         });
     }
@@ -1560,32 +1441,21 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         dout: &mut [T],
         dout_t: &mut [T],
     ) {
-        self.check_state_len(yy, "yy");
-        self.check_state_len(yy_t, "yy_t");
-        self.check_data_len(data, "data");
-        self.check_data_len(data_t, "data_t");
-        self.check_data_len(ddata, "ddata");
-        self.check_data_len(ddata_t, "ddata_t");
-        self.check_out_len(out, "out");
-        self.check_out_len(out_t, "out_t");
-        self.check_out_len(dout, "dout");
-        self.check_out_len(dout_t, "dout_t");
         let f = self.rev_grad_grad_functions().calc_out_srgrad_grad;
-        self.with_threading(|i, dim| unsafe {
+        let args = self.grad_grad_args::<10>(
+            yy,
+            yy_t,
+            None,
+            data,
+            data_t,
+            ddata,
+            ddata_t,
+            ArgKind::Out,
+            [out, out_t, dout, dout_t],
+        );
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(
-                t,
-                yy.as_ptr(),
-                yy_t.as_ptr(),
-                data.as_ptr() as *mut T,
-                data_t.as_ptr() as *mut T,
-                ddata.as_ptr() as *mut T,
-                ddata_t.as_ptr() as *mut T,
-                out.as_ptr(),
-                out_t.as_ptr() as *mut T,
-                dout.as_ptr() as *mut T,
-                dout_t.as_ptr() as *mut T,
-                i,
-                dim,
+                t, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], i, dim,
             )
         });
     }
@@ -1614,37 +1484,21 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         if dreset.is_empty() {
             return;
         }
-
-        self.check_state_len(yy, "yy");
-        self.check_state_len(yy_t, "yy_t");
-        self.check_state_len(dyy, "dyy");
-        self.check_state_len(dyy_t, "dyy_t");
-        self.check_data_len(data, "data");
-        self.check_data_len(data_t, "data_t");
-        self.check_data_len(ddata, "ddata");
-        self.check_data_len(ddata_t, "ddata_t");
-        self.check_state_len(reset, "reset");
-        self.check_state_len(reset_t, "reset_t");
-        self.check_state_len(dreset, "dreset");
-        self.check_state_len(dreset_t, "dreset_t");
         let f = self.grad_grad_functions().reset_grad_grad;
-        self.with_threading(|i, dim| unsafe {
+        let args = self.grad_grad_args::<12>(
+            yy,
+            yy_t,
+            Some((dyy, dyy_t, false)),
+            data,
+            data_t,
+            ddata,
+            ddata_t,
+            ArgKind::State,
+            [reset, reset_t, dreset, dreset_t],
+        );
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(
-                t,
-                yy.as_ptr(),
-                yy_t.as_ptr(),
-                dyy.as_ptr(),
-                dyy_t.as_ptr(),
-                data.as_ptr() as *mut T,
-                data_t.as_ptr() as *mut T,
-                ddata.as_ptr() as *mut T,
-                ddata_t.as_ptr() as *mut T,
-                reset.as_ptr(),
-                reset_t.as_ptr() as *mut T,
-                dreset.as_ptr() as *mut T,
-                dreset_t.as_ptr() as *mut T,
-                i,
-                dim,
+                t, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], i, dim,
             )
         });
     }
@@ -1672,37 +1526,21 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         if dreset.is_empty() {
             return;
         }
-
-        self.check_state_len(yy, "yy");
-        self.check_state_len(yy_t, "yy_t");
-        self.check_state_len(dyy, "dyy");
-        self.check_state_len(dyy_t, "dyy_t");
-        self.check_data_len(data, "data");
-        self.check_data_len(data_t, "data_t");
-        self.check_data_len(ddata, "ddata");
-        self.check_data_len(ddata_t, "ddata_t");
-        self.check_state_len(reset, "reset");
-        self.check_state_len(reset_t, "reset_t");
-        self.check_state_len(dreset, "dreset");
-        self.check_state_len(dreset_t, "dreset_t");
         let f = self.rev_grad_grad_functions().reset_rgrad_grad;
-        self.with_threading(|i, dim| unsafe {
+        let args = self.grad_grad_args::<12>(
+            yy,
+            yy_t,
+            Some((&*dyy, &*dyy_t, true)),
+            data,
+            data_t,
+            ddata,
+            ddata_t,
+            ArgKind::State,
+            [reset, reset_t, dreset, dreset_t],
+        );
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(
-                t,
-                yy.as_ptr(),
-                yy_t.as_ptr(),
-                dyy.as_ptr() as *mut T,
-                dyy_t.as_ptr() as *mut T,
-                data.as_ptr() as *mut T,
-                data_t.as_ptr() as *mut T,
-                ddata.as_ptr() as *mut T,
-                ddata_t.as_ptr() as *mut T,
-                reset.as_ptr(),
-                reset_t.as_ptr() as *mut T,
-                dreset.as_ptr() as *mut T,
-                dreset_t.as_ptr() as *mut T,
-                i,
-                dim,
+                t, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], i, dim,
             )
         });
     }
@@ -1728,33 +1566,21 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         if dreset.is_empty() {
             return;
         }
-
-        self.check_state_len(yy, "yy");
-        self.check_state_len(yy_t, "yy_t");
-        self.check_data_len(data, "data");
-        self.check_data_len(data_t, "data_t");
-        self.check_data_len(ddata, "ddata");
-        self.check_data_len(ddata_t, "ddata_t");
-        self.check_state_len(reset, "reset");
-        self.check_state_len(reset_t, "reset_t");
-        self.check_state_len(dreset, "dreset");
-        self.check_state_len(dreset_t, "dreset_t");
         let f = self.rev_grad_grad_functions().reset_srgrad_grad;
-        self.with_threading(|i, dim| unsafe {
+        let args = self.grad_grad_args::<10>(
+            yy,
+            yy_t,
+            None,
+            data,
+            data_t,
+            ddata,
+            ddata_t,
+            ArgKind::State,
+            [reset, reset_t, dreset, dreset_t],
+        );
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(
-                t,
-                yy.as_ptr(),
-                yy_t.as_ptr(),
-                data.as_ptr() as *mut T,
-                data_t.as_ptr() as *mut T,
-                ddata.as_ptr() as *mut T,
-                ddata_t.as_ptr() as *mut T,
-                reset.as_ptr(),
-                reset_t.as_ptr() as *mut T,
-                dreset.as_ptr() as *mut T,
-                dreset_t.as_ptr() as *mut T,
-                i,
-                dim,
+                t, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], i, dim,
             )
         });
     }
@@ -1780,40 +1606,22 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         dstop: &mut [T],
         dstop_t: &mut [T],
     ) {
-        if self.number_of_stop == 0 {
-            panic!("Model does not have a stop function");
-        }
-
-        self.check_state_len(yy, "yy");
-        self.check_state_len(yy_t, "yy_t");
-        self.check_state_len(dyy, "dyy");
-        self.check_state_len(dyy_t, "dyy_t");
-        self.check_data_len(data, "data");
-        self.check_data_len(data_t, "data_t");
-        self.check_data_len(ddata, "ddata");
-        self.check_data_len(ddata_t, "ddata_t");
-        self.check_stop_len(stop, "stop");
-        self.check_stop_len(stop_t, "stop_t");
-        self.check_stop_len(dstop, "dstop");
-        self.check_stop_len(dstop_t, "dstop_t");
+        self.assert_has_stop();
         let f = self.grad_grad_functions().calc_stop_grad_grad;
-        self.with_threading(|i, dim| unsafe {
+        let args = self.grad_grad_args::<12>(
+            yy,
+            yy_t,
+            Some((dyy, dyy_t, false)),
+            data,
+            data_t,
+            ddata,
+            ddata_t,
+            ArgKind::Stop,
+            [stop, stop_t, dstop, dstop_t],
+        );
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(
-                t,
-                yy.as_ptr(),
-                yy_t.as_ptr(),
-                dyy.as_ptr(),
-                dyy_t.as_ptr(),
-                data.as_ptr() as *mut T,
-                data_t.as_ptr() as *mut T,
-                ddata.as_ptr() as *mut T,
-                ddata_t.as_ptr() as *mut T,
-                stop.as_ptr(),
-                stop_t.as_ptr() as *mut T,
-                dstop.as_ptr() as *mut T,
-                dstop_t.as_ptr() as *mut T,
-                i,
-                dim,
+                t, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], i, dim,
             )
         });
     }
@@ -1838,40 +1646,22 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         dstop: &mut [T],
         dstop_t: &mut [T],
     ) {
-        if self.number_of_stop == 0 {
-            panic!("Model does not have a stop function");
-        }
-
-        self.check_state_len(yy, "yy");
-        self.check_state_len(yy_t, "yy_t");
-        self.check_state_len(dyy, "dyy");
-        self.check_state_len(dyy_t, "dyy_t");
-        self.check_data_len(data, "data");
-        self.check_data_len(data_t, "data_t");
-        self.check_data_len(ddata, "ddata");
-        self.check_data_len(ddata_t, "ddata_t");
-        self.check_stop_len(stop, "stop");
-        self.check_stop_len(stop_t, "stop_t");
-        self.check_stop_len(dstop, "dstop");
-        self.check_stop_len(dstop_t, "dstop_t");
+        self.assert_has_stop();
         let f = self.rev_grad_grad_functions().calc_stop_rgrad_grad;
-        self.with_threading(|i, dim| unsafe {
+        let args = self.grad_grad_args::<12>(
+            yy,
+            yy_t,
+            Some((&*dyy, &*dyy_t, true)),
+            data,
+            data_t,
+            ddata,
+            ddata_t,
+            ArgKind::Stop,
+            [stop, stop_t, dstop, dstop_t],
+        );
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(
-                t,
-                yy.as_ptr(),
-                yy_t.as_ptr(),
-                dyy.as_ptr() as *mut T,
-                dyy_t.as_ptr() as *mut T,
-                data.as_ptr() as *mut T,
-                data_t.as_ptr() as *mut T,
-                ddata.as_ptr() as *mut T,
-                ddata_t.as_ptr() as *mut T,
-                stop.as_ptr(),
-                stop_t.as_ptr() as *mut T,
-                dstop.as_ptr() as *mut T,
-                dstop_t.as_ptr() as *mut T,
-                i,
-                dim,
+                t, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], i, dim,
             )
         });
     }
@@ -1894,36 +1684,22 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         dstop: &mut [T],
         dstop_t: &mut [T],
     ) {
-        if self.number_of_stop == 0 {
-            panic!("Model does not have a stop function");
-        }
-
-        self.check_state_len(yy, "yy");
-        self.check_state_len(yy_t, "yy_t");
-        self.check_data_len(data, "data");
-        self.check_data_len(data_t, "data_t");
-        self.check_data_len(ddata, "ddata");
-        self.check_data_len(ddata_t, "ddata_t");
-        self.check_stop_len(stop, "stop");
-        self.check_stop_len(stop_t, "stop_t");
-        self.check_stop_len(dstop, "dstop");
-        self.check_stop_len(dstop_t, "dstop_t");
+        self.assert_has_stop();
         let f = self.rev_grad_grad_functions().calc_stop_srgrad_grad;
-        self.with_threading(|i, dim| unsafe {
+        let args = self.grad_grad_args::<10>(
+            yy,
+            yy_t,
+            None,
+            data,
+            data_t,
+            ddata,
+            ddata_t,
+            ArgKind::Stop,
+            [stop, stop_t, dstop, dstop_t],
+        );
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(
-                t,
-                yy.as_ptr(),
-                yy_t.as_ptr(),
-                data.as_ptr() as *mut T,
-                data_t.as_ptr() as *mut T,
-                ddata.as_ptr() as *mut T,
-                ddata_t.as_ptr() as *mut T,
-                stop.as_ptr(),
-                stop_t.as_ptr() as *mut T,
-                dstop.as_ptr() as *mut T,
-                dstop_t.as_ptr() as *mut T,
-                i,
-                dim,
+                t, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], i, dim,
             )
         });
     }
@@ -1944,28 +1720,10 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         ddata: &mut [T],
         ddata_t: &mut [T],
     ) {
-        self.check_state_len(yy, "yy");
-        self.check_state_len(yy_t, "yy_t");
-        self.check_state_len(dyy, "dyy");
-        self.check_state_len(dyy_t, "dyy_t");
-        self.check_data_len(data, "data");
-        self.check_data_len(data_t, "data_t");
-        self.check_data_len(ddata, "ddata");
-        self.check_data_len(ddata_t, "ddata_t");
         let f = self.grad_grad_functions().set_u0_grad_grad;
-        self.with_threading(|i, dim| unsafe {
-            f(
-                yy.as_ptr(),
-                yy_t.as_ptr() as *mut T,
-                dyy.as_ptr() as *mut T,
-                dyy_t.as_ptr() as *mut T,
-                data.as_ptr() as *mut T,
-                data_t.as_ptr() as *mut T,
-                ddata.as_ptr() as *mut T,
-                ddata_t.as_ptr() as *mut T,
-                i,
-                dim,
-            )
+        let args = self.set_u0_grad_grad_args(yy, yy_t, dyy, dyy_t, data, data_t, ddata, ddata_t);
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
+            f(p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], i, dim)
         });
     }
 
@@ -1986,29 +1744,35 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         ddata: &mut [T],
         ddata_t: &mut [T],
     ) {
-        self.check_state_len(yy, "yy");
-        self.check_state_len(yy_t, "yy_t");
-        self.check_state_len(dyy, "dyy");
-        self.check_state_len(dyy_t, "dyy_t");
-        self.check_data_len(data, "data");
-        self.check_data_len(data_t, "data_t");
-        self.check_data_len(ddata, "ddata");
-        self.check_data_len(ddata_t, "ddata_t");
         let f = self.rev_grad_grad_functions().set_u0_rgrad_grad;
-        self.with_threading(|i, dim| unsafe {
-            f(
-                yy.as_ptr(),
-                yy_t.as_ptr() as *mut T,
-                dyy.as_ptr() as *mut T,
-                dyy_t.as_ptr() as *mut T,
-                data.as_ptr() as *mut T,
-                data_t.as_ptr() as *mut T,
-                ddata.as_ptr() as *mut T,
-                ddata_t.as_ptr() as *mut T,
-                i,
-                dim,
-            )
+        let args = self.set_u0_grad_grad_args(yy, yy_t, dyy, dyy_t, data, data_t, ddata, ddata_t);
+        self.for_each_lane(args, true, |p, i, dim| unsafe {
+            f(p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], i, dim)
         });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn set_u0_grad_grad_args<'a>(
+        &self,
+        yy: &'a [T],
+        yy_t: &'a [T],
+        dyy: &'a [T],
+        dyy_t: &'a [T],
+        data: &'a [T],
+        data_t: &'a [T],
+        ddata: &'a [T],
+        ddata_t: &'a [T],
+    ) -> [LaneArg<'a, T>; 8] {
+        [
+            self.state(yy, "yy"),
+            self.state(yy_t, "yy_t").mutable(),
+            self.state(dyy, "dyy").mutable(),
+            self.state(dyy_t, "dyy_t").mutable(),
+            self.data(data, "data").mutable(),
+            self.data(data_t, "data_t").mutable(),
+            self.data(ddata, "ddata").mutable(),
+            self.data(ddata_t, "ddata_t").mutable(),
+        ]
     }
 
     pub fn set_id(&self, id: &mut [T]) {
@@ -2098,6 +1862,139 @@ mod tests {
     }
 
     generate_tests!(test_constants);
+    generate_tests!(test_batched_lanes);
+    generate_tests!(test_rhs_work_from_module);
+
+    /// The module carries the work estimate, so a compiler without the model (from an object
+    /// file, say) chooses the same threads.
+    #[allow(dead_code)]
+    fn test_rhs_work_from_module<
+        M: CodegenModuleCompile + CodegenModuleJit,
+        T: Scalar + RelativeEq,
+    >() {
+        let text = "A_ij { (0:3,0:3): 1 } u_i { (0:3): 1 } F_i { A_ij * sin(u_j) - u_i }";
+        let model = parse_ds_string(text).unwrap();
+        let discrete_model = DiscreteModel::build("work", &model).unwrap();
+        let mode = CompilerMode::MultiThreaded(None);
+        let options = CompilerOptions {
+            mode,
+            ..Default::default()
+        };
+        let compiler =
+            Compiler::<M, T>::from_discrete_model(&discrete_model, options, Some(text)).unwrap();
+        let mut work = 0;
+        unsafe { (compiler.jit_functions.get_rhs_work)(&mut work) };
+        assert_eq!(work as usize, discrete_model.rhs_work());
+        assert_eq!(
+            compiler.lanes_per_task,
+            mode.lanes_per_task(discrete_model.rhs_work())
+        );
+    }
+
+    /// Batched calls, with per-lane inputs and `nk = 2` directions per batch lane, give the same
+    /// results as one call per lane.
+    #[allow(dead_code)]
+    fn test_batched_lanes<M: CodegenModuleCompile + CodegenModuleJit, T: Scalar + RelativeEq>() {
+        let text = "
+        in_i { a = 1, b = 2 }
+        u_i { x = 1, y = 2, z = 3 }
+        s_i { a * u_i }
+        F_i { -s_i + b * sin(u_i) }
+        out_i { x + y, z * a }
+        ";
+        let model = parse_ds_string(text).unwrap();
+        let discrete_model = DiscreteModel::build("batched", &model).unwrap();
+        let val = |i: usize| T::from_f64(0.1 * (i as f64 + 1.0)).unwrap();
+        let zeros = |n: usize| vec![T::zero(); n];
+        let assert_lane = |a: &[T], b: &[T]| {
+            for (a, b) in a.iter().zip(b) {
+                assert_relative_eq!(*a, *b);
+            }
+        };
+        let t = T::from_f64(0.5).unwrap();
+        for mode in [
+            CompilerMode::SingleThreaded,
+            CompilerMode::MultiThreaded(Some(2)),
+            // a pool larger than the 3 threads that split a lane
+            CompilerMode::MultiThreaded(Some(8)),
+        ] {
+            let options = CompilerOptions {
+                mode,
+                ..Default::default()
+            };
+            let compiler =
+                Compiler::<M, T>::from_discrete_model(&discrete_model, options, Some(text))
+                    .unwrap();
+            let (n, np, nout, nd, _, _, _) = compiler.get_dims();
+            let (nb, nk) = (3, 2);
+
+            let inputs: Vec<T> = (0..np * nb).map(val).collect();
+            let mut data = zeros(nd * nb);
+            compiler.set_inputs(&inputs, &mut data, 0);
+            let mut yy = zeros(n * nb);
+            compiler.set_u0(&mut yy, &mut data);
+            yy.iter_mut()
+                .enumerate()
+                .for_each(|(i, y)| *y = *y + val(i));
+            let mut rr = zeros(n * nb);
+            compiler.rhs(t, &yy, &mut data, &mut rr);
+            let mut out = zeros(nout * nb);
+            compiler.calc_out(t, &yy, &mut data, &mut out);
+            let dyy: Vec<T> = (0..n * nb * nk).map(val).collect();
+            let mut ddata = zeros(nd * nb * nk);
+            let mut drr = zeros(n * nb * nk);
+            compiler.rhs_grad(t, &yy, &dyy, &mut data, &mut ddata, &rr, &mut drr);
+            let mut inputs_back = zeros(np * nb);
+            compiler.get_inputs(&mut inputs_back, &data);
+            assert_lane(&inputs_back, &inputs);
+
+            for b in 0..nb {
+                let mut d = compiler.get_new_data();
+                compiler.set_inputs(&inputs[b * np..][..np], &mut d, 0);
+                let mut y0 = zeros(n);
+                compiler.set_u0(&mut y0, &mut d);
+                let y = &yy[b * n..][..n];
+                let mut r = zeros(n);
+                compiler.rhs(t, y, &mut d, &mut r);
+                assert_lane(&r, &rr[b * n..][..n]);
+                let mut o = zeros(nout);
+                compiler.calc_out(t, y, &mut d, &mut o);
+                assert_lane(&o, &out[b * nout..][..nout]);
+                for k in 0..nk {
+                    let lane = b * nk + k;
+                    let (mut dd, mut dr) = (zeros(nd), zeros(n));
+                    compiler.rhs_grad(t, y, &dyy[lane * n..][..n], &mut d, &mut dd, &r, &mut dr);
+                    assert_lane(&dr, &drr[lane * n..][..n]);
+                }
+            }
+
+            // one lane of inputs broadcasts to every lane of data
+            let mut data_b = zeros(nd * nb);
+            compiler.set_inputs(&inputs[..np], &mut data_b, 0);
+            let mut inputs_b = zeros(np * nb);
+            compiler.get_inputs(&mut inputs_b, &data_b);
+            for b in 0..nb {
+                assert_lane(&inputs_b[b * np..][..np], &inputs[..np]);
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "cranelift")]
+    #[should_panic(expected = "Expected arg rr has len a multiple of 3")]
+    fn batched_partial_lane_panics() {
+        let text = "u_i { x = 1, y = 2, z = 3 } F_i { u_i }";
+        let model = parse_ds_string(text).unwrap();
+        let discrete_model = DiscreteModel::build("batched", &model).unwrap();
+        let compiler = Compiler::<crate::CraneliftJitModule, f64>::from_discrete_model(
+            &discrete_model,
+            Default::default(),
+            Some(text),
+        )
+        .unwrap();
+        let mut data = compiler.get_new_data();
+        compiler.rhs(0.0, &[0.0; 3], &mut data, &mut [0.0; 4]);
+    }
 
     #[allow(dead_code)]
     fn test_constants<M: CodegenModuleCompile + CodegenModuleJit, T: Scalar + RelativeEq>() {

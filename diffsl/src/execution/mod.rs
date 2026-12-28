@@ -11,8 +11,11 @@ pub mod llvm;
 pub mod object;
 
 pub mod compiler;
+#[cfg(all(feature = "cuda", feature = "llvm"))]
+pub mod cuda;
 pub mod functions;
 pub mod interface;
+pub mod lanes;
 pub mod mmap;
 pub mod module;
 pub mod relocations;

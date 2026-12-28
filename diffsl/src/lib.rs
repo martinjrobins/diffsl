@@ -14,6 +14,8 @@ pub mod utils;
 pub use execution::compiler::Compiler;
 #[cfg(feature = "cranelift")]
 pub use execution::cranelift::codegen::{CraneliftJitModule, CraneliftObjectModule};
+#[cfg(all(feature = "cuda", feature = "llvm"))]
+pub use execution::cuda::{CudaCompiler, DeviceSlice};
 #[cfg(feature = "external")]
 pub use execution::external::ExternalModule;
 #[cfg(feature = "external_dynamic")]

@@ -1,11 +1,12 @@
 use anyhow::{anyhow, Ok, Result};
 use codegen::ir::{AtomicRmwOp, FuncRef, GlobalValue, StackSlot};
 use cranelift::prelude::*;
-use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_jit::{ArenaMemoryProvider, JITBuilder, JITModule};
 use cranelift_module::{DataDescription, DataId, FuncId, FuncOrDataId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use std::collections::HashMap;
 use std::iter::zip;
+use std::mem::ManuallyDrop;
 use std::sync::{Mutex, MutexGuard};
 use target_lexicon::{Endianness, PointerWidth, Triple};
 
@@ -31,7 +32,7 @@ pub struct CraneliftModule<M: Module> {
     ctx: codegen::Context,
 
     /// The module, with the object backend.
-    module: Mutex<M>,
+    module: ManuallyDrop<Mutex<M>>,
 
     emitted_object: Mutex<Option<Vec<u8>>>,
 
@@ -49,6 +50,17 @@ pub struct CraneliftModule<M: Module> {
     int_ptr_type: types::Type,
     threaded: bool,
     stages: GroupStages,
+
+    /// Releases the module, freeing JIT memory for a `JITModule`
+    free_module: fn(M),
+}
+
+impl<M: Module> Drop for CraneliftModule<M> {
+    fn drop(&mut self) {
+        // SAFETY: `module` is not used again
+        let module = unsafe { ManuallyDrop::take(&mut self.module) };
+        (self.free_module)(module.into_inner().unwrap_or_else(|e| e.into_inner()));
+    }
 }
 
 pub type CraneliftJitModule = CraneliftModule<JITModule>;
@@ -134,8 +146,8 @@ impl<M: Module> CraneliftModule<M> {
         self.ctx.func.signature.params.clear();
         self.ctx.func.signature.returns.clear();
 
-        // arg is the number of threads
-        let arg_types = &[self.int_type];
+        // args are the count to wait for and the number of threads
+        let arg_types = &[self.int_type, self.int_type];
         for ty in arg_types {
             self.ctx.func.signature.params.push(AbiParam::new(*ty));
         }
@@ -148,15 +160,25 @@ impl<M: Module> CraneliftModule<M> {
             module.declare_data_in_func(self.thread_counter.unwrap(), builder.func);
 
         let entry_block = builder.create_block();
+        let count_block = builder.create_block();
         let wait_loop_block = builder.create_block();
         let barrier_done_block = builder.create_block();
 
         builder.append_block_params_for_function_params(entry_block);
         let thread_count = builder.block_params(entry_block)[0];
+        let num_threads = builder.block_params(entry_block)[1];
 
         // Tell the builder to emit code in this block.
         builder.switch_to_block(entry_block);
         builder.seal_block(entry_block);
+
+        // one thread has no one to wait for: skip the shared counter, so that lanes can run at once
+        let single_thread = builder.ins().icmp_imm(IntCC::Equal, num_threads, 1);
+        builder
+            .ins()
+            .brif(single_thread, barrier_done_block, &[], count_block, &[]);
+        builder.switch_to_block(count_block);
+        builder.seal_block(count_block);
 
         // load the total thread count
         let thread_counter = builder
@@ -560,7 +582,7 @@ impl<M: Module> CraneliftModule<M> {
         let mut ret = Self {
             builder_context: FunctionBuilderContext::new(),
             ctx: module.make_context(),
-            module: Mutex::new(module),
+            module: ManuallyDrop::new(Mutex::new(module)),
             emitted_object: Mutex::new(None),
             indices_id,
             constants_id,
@@ -574,6 +596,7 @@ impl<M: Module> CraneliftModule<M> {
             threaded,
             stages: TensorGroup::stages_for_codegen(model, threaded),
             thread_counter,
+            free_module: drop,
         };
         if threaded {
             ret.compile_barrier_init()?;
@@ -588,6 +611,7 @@ impl<M: Module> CraneliftModule<M> {
         let calc_out = ret.compile_calc_out(model)?;
         let _set_id = ret.compile_set_id(model)?;
         let _get_dims = ret.compile_get_dims(model)?;
+        let _get_rhs_work = ret.compile_get_rhs_work(model)?;
         let set_inputs = ret.compile_set_inputs(model)?;
         let _get_inputs = ret.compile_get_inputs(model)?;
         let _set_constants = ret.compile_set_constants(model, constants_use_jit)?;
@@ -774,6 +798,25 @@ impl<M: Module> CraneliftModule<M> {
             codegen.builder.finalize();
         }
         self.declare_function("mass")
+    }
+
+    fn compile_get_rhs_work(&mut self, model: &DiscreteModel) -> Result<FuncId> {
+        let arg_types = &[self.int_ptr_type];
+        let arg_names = &["work"];
+        {
+            let mut codegen = CraneliftCodeGen::new(self, model, arg_names, arg_types);
+            let work = u32::try_from(model.rhs_work()).unwrap_or(u32::MAX);
+            let val = codegen
+                .builder
+                .ins()
+                .iconst(codegen.int_type, i64::from(work));
+            let ptr = codegen.variables.get("work").unwrap();
+            let ptr = codegen.builder.use_var(*ptr);
+            codegen.builder.ins().store(codegen.mem_flags, val, ptr, 0);
+            codegen.builder.ins().return_(&[]);
+            codegen.builder.finalize();
+        }
+        self.declare_function("get_rhs_work")
     }
 
     fn compile_get_dims(&mut self, model: &DiscreteModel) -> Result<FuncId> {
@@ -1033,7 +1076,7 @@ impl CodegenModuleCompile for CraneliftModule<ObjectModule> {
         real_type: RealType,
         _code: Option<&str>,
     ) -> Result<Self> {
-        let thread_dim = options.mode.thread_dim(model.state().nnz());
+        let thread_dim = options.mode.thread_dim(model.rhs_work());
         let threaded = thread_dim > 1;
 
         let triple = triple.unwrap_or(Triple::host());
@@ -1058,7 +1101,7 @@ impl CodegenModuleCompile for CraneliftModule<JITModule> {
         real_type: RealType,
         _code: Option<&str>,
     ) -> Result<Self> {
-        let thread_dim = options.mode.thread_dim(model.state().nnz());
+        let thread_dim = options.mode.thread_dim(model.rhs_work());
         let threaded = thread_dim > 1;
 
         let triple = triple.unwrap_or(Triple::host());
@@ -1151,15 +1194,25 @@ impl CodegenModuleCompile for CraneliftModule<JITModule> {
             );
         }
 
+        // code and data refer to each other with 32-bit offsets, so they must be within 2 GiB:
+        // one reserved region keeps them together, where separate mappings can land far apart.
+        // Windows commits the whole region. ponytail: fixed 64 MiB (the DFN model uses 0.3 MiB),
+        // size it from the model if one runs out
+        let arena = ArenaMemoryProvider::new_with_size(64 << 20)
+            .map_err(|e| anyhow!("Failed to reserve JIT memory: {e}"))?;
+        builder.memory_provider(Box::new(arena));
         let module = JITModule::new(builder);
-        Self::new(
+        let mut ret = Self::new(
             triple,
             model,
             threaded,
             module,
             real_type,
             options.constants_use_jit,
-        )
+        )?;
+        // SAFETY: the compiled functions are only called while this module is alive
+        ret.free_module = |module| unsafe { module.free_memory() };
+        Ok(ret)
     }
 }
 
@@ -1255,7 +1308,9 @@ impl<'ctx, M: Module> CraneliftCodeGen<'ctx, M> {
         let nbarrier = self.builder.ins().iconst(self.int_type, nbarrier + 1);
         let thread_dim_mul_nbarrier = self.builder.ins().imul(thread_dim, nbarrier);
         let barrier = self.get_function("barrier", false).unwrap();
-        self.builder.ins().call(barrier, &[thread_dim_mul_nbarrier]);
+        self.builder
+            .ins()
+            .call(barrier, &[thread_dim_mul_nbarrier, thread_dim]);
     }
     fn jit_compile_expr(
         &mut self,

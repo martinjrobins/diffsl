@@ -4,6 +4,8 @@ use std::collections::HashMap;
 type UIntType = u32;
 
 pub type BarrierInitFunc = unsafe extern "C" fn();
+/// [crate::discretise::DiscreteModel::rhs_work], saturated at `u32::MAX`.
+pub type GetRhsWorkFunc = unsafe extern "C" fn(work: *mut UIntType);
 
 pub type SetConstantsFunc = unsafe extern "C" fn(thread_id: UIntType, thread_dim: UIntType);
 
@@ -381,6 +383,7 @@ pub(crate) struct JitFunctions<T> {
     pub(crate) get_inputs: GetInputsFunc<T>,
     #[allow(dead_code)]
     pub(crate) barrier_init: Option<BarrierInitFunc>,
+    pub(crate) get_rhs_work: GetRhsWorkFunc,
     pub(crate) set_constants: SetConstantsFunc,
 }
 
@@ -396,6 +399,7 @@ impl<T> JitFunctions<T> {
             "calc_stop",
             "set_id",
             "get_dims",
+            "get_rhs_work",
             "set_inputs",
             "get_inputs",
             "set_constants",
@@ -424,6 +428,8 @@ impl<T> JitFunctions<T> {
         let barrier_init = symbol_map.get("barrier_init").map(|func_ptr| unsafe {
             std::mem::transmute::<*const u8, BarrierInitFunc>(*func_ptr)
         });
+        let get_rhs_work =
+            unsafe { std::mem::transmute::<*const u8, GetRhsWorkFunc>(symbol_map["get_rhs_work"]) };
         let set_constants = unsafe {
             std::mem::transmute::<*const u8, SetConstantsFunc>(symbol_map["set_constants"])
         };
@@ -440,6 +446,7 @@ impl<T> JitFunctions<T> {
             set_inputs,
             get_inputs,
             barrier_init,
+            get_rhs_work,
             set_constants,
         })
     }

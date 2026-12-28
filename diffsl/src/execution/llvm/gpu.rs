@@ -317,7 +317,8 @@ impl<'ctx> CodeGen<'ctx> {
     }
 }
 
-#[cfg(test)]
+// needs libdevice from a CUDA toolkit
+#[cfg(all(test, feature = "cuda"))]
 mod tests {
     use crate::discretise::DiscreteModel;
     use crate::execution::llvm::codegen::LlvmModule;

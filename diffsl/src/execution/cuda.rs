@@ -6,7 +6,9 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
-use cudarc::driver::{result, sys, CudaContext, CudaFunction, CudaModule, CudaSlice, DevicePtr};
+use cudarc::driver::{
+    result, sys, CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr,
+};
 use cudarc::nvrtc::Ptx;
 
 use super::compiler::CompilerOptions;
@@ -35,9 +37,14 @@ impl<T> DeviceSlice<T> {
             _marker: PhantomData,
         }
     }
+
+    /// The memory of `s`, used on `stream`.
+    pub fn from_cuda(s: &CudaSlice<T>, stream: &Arc<CudaStream>) -> Self {
+        Self::new(s.device_ptr(stream).0, s.len())
+    }
 }
 
-/// An arg of a kernel, after the `(nlanes, threads_per_lane)` args.
+/// An arg of a kernel, after the `(nlanes, threads_per_lane, lane_offset)` args.
 enum KernelArg<T> {
     Real(T),
     Int(u32),
@@ -231,10 +238,6 @@ impl<T: Scalar> CudaCompiler<T> {
                 KernelArg::Null => slots.extend([0, 0, 0]),
             }
         }
-        let mut params: Vec<*mut c_void> = slots
-            .iter_mut()
-            .map(|s| s as *mut u64 as *mut c_void)
-            .collect();
         self.ctx
             .bind_to_thread()
             .expect("Failed to bind the CUDA context");
@@ -251,10 +254,14 @@ impl<T: Scalar> CudaCompiler<T> {
             if blocks == 0 || lanes == 0 {
                 continue;
             }
+            slots[2] = lane_offset as u64;
+            let mut params: Vec<*mut c_void> = slots
+                .iter_mut()
+                .map(|s| s as *mut u64 as *mut c_void)
+                .collect();
             // SAFETY: `params` points to `slots`, which follow the kernel's params (see
             // `compile_kernel`), each value at the start of its slot. The launch copies them.
             unsafe {
-                *params[2].cast::<u64>() = lane_offset as u64;
                 result::launch_kernel(
                     kernel.cu_function(),
                     (blocks, 1, 1),

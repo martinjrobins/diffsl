@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DevicePtr, DeviceRepr};
+use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DeviceRepr};
 use diffsl::execution::scalar::Scalar;
 use diffsl::{Compiler, CudaCompiler, DeviceSlice, LlvmModule};
 
@@ -35,8 +35,7 @@ impl Device {
         self.stream.clone_dtoh(s).unwrap()
     }
     fn slice<T: DeviceRepr>(&self, s: &CudaSlice<T>) -> DeviceSlice<T> {
-        let (ptr, _sync) = s.device_ptr(&self.stream);
-        DeviceSlice::new(ptr, s.len())
+        DeviceSlice::from_cuda(s, &self.stream)
     }
 }
 

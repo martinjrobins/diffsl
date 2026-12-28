@@ -46,6 +46,20 @@ pub(crate) const KERNEL_FUNCTIONS: &[&str] = &[
     "calc_out_srgrad",
     "calc_stop_srgrad",
     "reset_srgrad",
+    "set_u0_grad_grad",
+    "rhs_grad_grad",
+    "calc_out_grad_grad",
+    "calc_stop_grad_grad",
+    "reset_grad_grad",
+    "set_u0_rgrad_grad",
+    "rhs_rgrad_grad",
+    "calc_out_rgrad_grad",
+    "calc_stop_rgrad_grad",
+    "reset_rgrad_grad",
+    "rhs_srgrad_grad",
+    "calc_out_srgrad_grad",
+    "calc_stop_srgrad_grad",
+    "reset_srgrad_grad",
 ];
 
 /// Functions with no `(thread_id, thread_dim)` args, run by one thread per lane.

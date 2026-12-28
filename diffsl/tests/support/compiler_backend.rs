@@ -14,10 +14,7 @@ use diffsl::{
 
 /// Declares the methods of [Backend] and implements them for [Compiler] by delegation.
 macro_rules! backend {
-    (
-        $( fn $name:ident(&self $(, $arg:ident: $ty:ty)* $(,)?) $(-> $ret:ty)?; )*
-        second_order { $( fn $name2:ident(&self $(, $arg2:ident: $ty2:ty)*); )* }
-    ) => {
+    ($( fn $name:ident(&self $(, $arg:ident: $ty:ty)* $(,)?) $(-> $ret:ty)?; )*) => {
         pub trait Backend<T: Scalar>: Sized + Send + Sync + 'static {
             fn from_discrete_model(
                 model: &DiscreteModel,
@@ -36,12 +33,6 @@ macro_rules! backend {
             $(
                 #[allow(clippy::too_many_arguments, dead_code)]
                 fn $name(&self $(, $arg: $ty)*) $(-> $ret)?;
-            )*
-            $(
-                #[allow(clippy::too_many_arguments, unused_variables, dead_code)]
-                fn $name2(&self $(, $arg2: $ty2)*) {
-                    panic!("module does not support second-order autograd")
-                }
             )*
         }
 
@@ -75,11 +66,6 @@ macro_rules! backend {
             $(
                 fn $name(&self $(, $arg: $ty)*) $(-> $ret)? {
                     Compiler::$name(self $(, $arg)*)
-                }
-            )*
-            $(
-                fn $name2(&self $(, $arg2: $ty2)*) {
-                    Compiler::$name2(self $(, $arg2)*)
                 }
             )*
         }
@@ -133,7 +119,6 @@ backend! {
     fn reset_sgrad(&self, t: T, yy: &[T], data: &mut [T], ddata: &mut [T], reset: &[T], dreset: &mut [T]);
     fn reset_srgrad(&self, t: T, yy: &[T], data: &mut [T], ddata: &mut [T], reset: &[T], dreset: &mut [T]);
 
-    second_order {
     fn rhs_grad_grad(&self, t: T, yy: &[T], yy_t: &[T], dyy: &[T], dyy_t: &[T], data: &mut [T], data_t: &mut [T], ddata: &mut [T], ddata_t: &mut [T], rr: &[T], rr_t: &mut [T], drr: &mut [T], drr_t: &mut [T]);
     fn rhs_rgrad_grad(&self, t: T, yy: &[T], yy_t: &[T], dyy: &mut [T], dyy_t: &mut [T], data: &mut [T], data_t: &mut [T], ddata: &mut [T], ddata_t: &mut [T], rr: &[T], rr_t: &mut [T], drr: &mut [T], drr_t: &mut [T]);
     fn rhs_srgrad_grad(&self, t: T, yy: &[T], yy_t: &[T], data: &mut [T], data_t: &mut [T], ddata: &mut [T], ddata_t: &mut [T], rr: &[T], rr_t: &mut [T], drr: &mut [T], drr_t: &mut [T]);
@@ -148,7 +133,6 @@ backend! {
     fn calc_stop_srgrad_grad(&self, t: T, yy: &[T], yy_t: &[T], data: &mut [T], data_t: &mut [T], ddata: &mut [T], ddata_t: &mut [T], stop: &[T], stop_t: &mut [T], dstop: &mut [T], dstop_t: &mut [T]);
     fn set_u0_grad_grad(&self, yy: &[T], yy_t: &mut [T], dyy: &mut [T], dyy_t: &mut [T], data: &mut [T], data_t: &mut [T], ddata: &mut [T], ddata_t: &mut [T]);
     fn set_u0_rgrad_grad(&self, yy: &[T], yy_t: &mut [T], dyy: &mut [T], dyy_t: &mut [T], data: &mut [T], data_t: &mut [T], ddata: &mut [T], ddata_t: &mut [T]);
-    }
 }
 
 #[cfg(feature = "llvm")]
@@ -289,7 +273,7 @@ mod cuda {
             true
         }
         fn supports_second_order_autodiff(&self) -> bool {
-            false
+            self.gpu.supports_second_order_autodiff()
         }
         fn get_tensors(&self) -> Vec<String> {
             self.cpu.get_tensors()
@@ -356,6 +340,20 @@ mod cuda {
             fn reset_rgrad(t: T, [yy: &[T], dyy: &mut [T], data: &mut [T], ddata: &mut [T], reset: &[T], dreset: &mut [T]]);
             fn reset_sgrad(t: T, [yy: &[T], data: &mut [T], ddata: &mut [T], reset: &[T], dreset: &mut [T]]);
             fn reset_srgrad(t: T, [yy: &[T], data: &mut [T], ddata: &mut [T], reset: &[T], dreset: &mut [T]]);
+            fn rhs_grad_grad(t: T, [yy: &[T], yy_t: &[T], dyy: &[T], dyy_t: &[T], data: &mut [T], data_t: &mut [T], ddata: &mut [T], ddata_t: &mut [T], rr: &[T], rr_t: &mut [T], drr: &mut [T], drr_t: &mut [T]]);
+            fn rhs_rgrad_grad(t: T, [yy: &[T], yy_t: &[T], dyy: &mut [T], dyy_t: &mut [T], data: &mut [T], data_t: &mut [T], ddata: &mut [T], ddata_t: &mut [T], rr: &[T], rr_t: &mut [T], drr: &mut [T], drr_t: &mut [T]]);
+            fn rhs_srgrad_grad(t: T, [yy: &[T], yy_t: &[T], data: &mut [T], data_t: &mut [T], ddata: &mut [T], ddata_t: &mut [T], rr: &[T], rr_t: &mut [T], drr: &mut [T], drr_t: &mut [T]]);
+            fn calc_out_grad_grad(t: T, [yy: &[T], yy_t: &[T], dyy: &[T], dyy_t: &[T], data: &mut [T], data_t: &mut [T], ddata: &mut [T], ddata_t: &mut [T], out: &[T], out_t: &mut [T], dout: &mut [T], dout_t: &mut [T]]);
+            fn calc_out_rgrad_grad(t: T, [yy: &[T], yy_t: &[T], dyy: &mut [T], dyy_t: &mut [T], data: &mut [T], data_t: &mut [T], ddata: &mut [T], ddata_t: &mut [T], out: &[T], out_t: &mut [T], dout: &mut [T], dout_t: &mut [T]]);
+            fn calc_out_srgrad_grad(t: T, [yy: &[T], yy_t: &[T], data: &mut [T], data_t: &mut [T], ddata: &mut [T], ddata_t: &mut [T], out: &[T], out_t: &mut [T], dout: &mut [T], dout_t: &mut [T]]);
+            fn reset_grad_grad(t: T, [yy: &[T], yy_t: &[T], dyy: &[T], dyy_t: &[T], data: &mut [T], data_t: &mut [T], ddata: &mut [T], ddata_t: &mut [T], reset: &[T], reset_t: &mut [T], dreset: &mut [T], dreset_t: &mut [T]]);
+            fn reset_rgrad_grad(t: T, [yy: &[T], yy_t: &[T], dyy: &mut [T], dyy_t: &mut [T], data: &mut [T], data_t: &mut [T], ddata: &mut [T], ddata_t: &mut [T], reset: &[T], reset_t: &mut [T], dreset: &mut [T], dreset_t: &mut [T]]);
+            fn reset_srgrad_grad(t: T, [yy: &[T], yy_t: &[T], data: &mut [T], data_t: &mut [T], ddata: &mut [T], ddata_t: &mut [T], reset: &[T], reset_t: &mut [T], dreset: &mut [T], dreset_t: &mut [T]]);
+            fn calc_stop_grad_grad(t: T, [yy: &[T], yy_t: &[T], dyy: &[T], dyy_t: &[T], data: &mut [T], data_t: &mut [T], ddata: &mut [T], ddata_t: &mut [T], stop: &[T], stop_t: &mut [T], dstop: &mut [T], dstop_t: &mut [T]]);
+            fn calc_stop_rgrad_grad(t: T, [yy: &[T], yy_t: &[T], dyy: &mut [T], dyy_t: &mut [T], data: &mut [T], data_t: &mut [T], ddata: &mut [T], ddata_t: &mut [T], stop: &[T], stop_t: &mut [T], dstop: &mut [T], dstop_t: &mut [T]]);
+            fn calc_stop_srgrad_grad(t: T, [yy: &[T], yy_t: &[T], data: &mut [T], data_t: &mut [T], ddata: &mut [T], ddata_t: &mut [T], stop: &[T], stop_t: &mut [T], dstop: &mut [T], dstop_t: &mut [T]]);
+            fn set_u0_grad_grad([yy: &[T], yy_t: &mut [T], dyy: &mut [T], dyy_t: &mut [T], data: &mut [T], data_t: &mut [T], ddata: &mut [T], ddata_t: &mut [T]]);
+            fn set_u0_rgrad_grad([yy: &[T], yy_t: &mut [T], dyy: &mut [T], dyy_t: &mut [T], data: &mut [T], data_t: &mut [T], ddata: &mut [T], ddata_t: &mut [T]]);
         }
     }
 }

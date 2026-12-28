@@ -432,9 +432,8 @@ pub struct PtxModule {
 impl LlvmModule {
     /// Compiles `model` to PTX for the CUDA architecture `arch` (e.g. `sm_80`).
     ///
-    /// Every function is threaded, the threads of a lane being threads of one block, so the
-    /// second-order functions are not compiled. Each function `f` has an entry point
-    /// `f_kernel`, see [CodeGen] for its args.
+    /// Every function is threaded, the threads of a lane being threads of one block. Each
+    /// function `f` has an entry point `f_kernel`, see [CodeGen] for its args.
     pub fn to_ptx(
         model: &DiscreteModel,
         options: CompilerOptions,
@@ -466,11 +465,6 @@ impl LlvmModule {
     ) -> Result<Self> {
         let gpu = gpu_arch.is_some();
         if gpu {
-            if options.second_order {
-                return Err(anyhow!(
-                    "second-order autodiff is not supported for CUDA devices"
-                ));
-            }
             // the constants are computed now and stored in the module
             options.constants_use_jit = false;
         }
@@ -479,12 +473,6 @@ impl LlvmModule {
         if (unsafe { LLVMIsMultithreaded() } <= 0) {
             return Err(anyhow!(
                 "LLVM is not compiled with multithreading support, but this codegen module requires it."
-            ));
-        }
-
-        if options.second_order && threaded {
-            return Err(anyhow!(
-                "second-order autodiff is not supported for multi-threaded models"
             ));
         }
 

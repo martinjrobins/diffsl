@@ -1172,8 +1172,17 @@ impl Layout {
     /// For a sparse matrix-vector product, this is the difference between the number of nonzeros
     /// and the number of elements of the matrix.
     fn broadcast_to_shape_of_product(&self, shape: &Shape, other: &Layout) -> Self {
-        if self.state_deps.is_empty() && self.input_deps.is_empty() {
+        let has_deps = !self.state_deps.is_empty() || !self.input_deps.is_empty();
+        let is_broadcast = (0..shape.len()).any(|axis| self.is_broadcast_axis(axis, shape));
+        // the product of two diagonal layouts keeps all the dependencies
+        let has_zeros = other.is_sparse() || (other.is_diagonal() && self.is_dense());
+        // a dense axis of `other` has no zeros, and an additional axis is always dense
+        let has_dense_axes = other.n_dense_axes > 0 || other.rank() < shape.len();
+        if !has_deps || !is_broadcast || !has_zeros || has_dense_axes {
             return self.broadcast_to_shape(shape);
+        }
+        if other.is_sparse() && other.shape == *shape {
+            return self.broadcast_to_shape_at(shape, Some(&other.indices));
         }
         let other = Layout {
             indices: other.indices.clone(),
@@ -1185,18 +1194,17 @@ impl Layout {
             n_dense_axes: other.n_dense_axes,
         }
         .broadcast_to_shape(shape);
-        // the product of two diagonal layouts keeps all the dependencies
-        let has_zeros = other.is_sparse() || (other.is_diagonal() && self.is_dense());
-        if has_zeros && other.n_dense_axes == 0 {
-            let nonzeros: Vec<Index> = other.indices().collect();
-            self.broadcast_to_shape_at(shape, Some(&nonzeros))
-        } else {
-            self.broadcast_to_shape(shape)
-        }
+        let nonzeros: Vec<Index> = other.indices().collect();
+        self.broadcast_to_shape_at(shape, Some(&nonzeros))
+    }
+
+    /// True if a broadcast to `shape` repeats this layout along `axis`
+    fn is_broadcast_axis(&self, axis: usize, shape: &Shape) -> bool {
+        axis >= self.rank() || (self.shape[axis] == 1 && shape[axis] != 1)
     }
 
     /// Broadcasts to `shape`. If `nonzeros` is given, then the broadcast dependencies are only
-    /// at these indices.
+    /// at these indices, and there must be at least one broadcast axis.
     fn broadcast_to_shape_at(&self, shape: &Shape, nonzeros: Option<&[Index]>) -> Self {
         for i in 0..min(self.rank(), shape.len()) {
             if self.shape[i] != shape[i] && self.shape[i] != 1 {
@@ -1208,7 +1216,7 @@ impl Layout {
         }
         let mut indices = self.indices.clone();
         let broadcast_axes: Vec<usize> = (0..shape.len())
-            .filter(|&i| i >= self.shape.len() || (self.shape[i] == 1 && self.shape[i] != shape[i]))
+            .filter(|&i| self.is_broadcast_axis(i, shape))
             .collect();
         let broadcast_sparse_axes = broadcast_axes
             .iter()
@@ -1237,16 +1245,17 @@ impl Layout {
         indices.sort_by(Self::cmp_index);
 
         // for each broadcast axis, the positions of the nonzeros on each line along this axis. The
-        // key is the index of the start of the line
+        // key is the position in `shape` of the start of the line
         let lines = nonzeros.map(|nonzeros| {
             broadcast_axes
                 .iter()
                 .map(|&axis| {
-                    let mut lines: HashMap<Index, Vec<i64>> = HashMap::new();
+                    let stride: usize = shape.iter().skip(axis + 1).product();
+                    let mut lines: HashMap<usize, Vec<i64>> = HashMap::new();
                     for index in nonzeros {
-                        let mut start = index.clone();
-                        start[axis] = 0;
-                        lines.entry(start).or_default().push(index[axis]);
+                        let j = index[axis];
+                        let start = Self::ravel_index(index, shape) - j as usize * stride;
+                        lines.entry(start).or_default().push(j);
                     }
                     lines
                 })
@@ -1262,10 +1271,11 @@ impl Layout {
                     base_idx[i] = *v;
                 }
             }
-            if let (Some(lines), false) = (&lines, broadcast_axes.is_empty()) {
+            if let Some(lines) = &lines {
+                let start = Self::ravel_index(&base_idx, shape);
                 let mut new_indices = Vec::new();
                 for (lines, &axis) in zip(lines, &broadcast_axes) {
-                    for &j in lines.get(&base_idx).into_iter().flatten() {
+                    for &j in lines.get(&start).into_iter().flatten() {
                         let mut new_bi = base_idx.clone();
                         new_bi[axis] = j;
                         new_indices.push(new_bi);

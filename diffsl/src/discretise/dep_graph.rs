@@ -5,6 +5,10 @@ use crate::ast::{Ast, AstKind, Name};
 
 use super::{env::Env, DiscreteModel, Tensor, TensorBlock};
 
+/// For each group of intermediate tensors, the stages of the group. A stage has the positions of its
+/// tensors in [TensorGroup::defns].
+pub(crate) type GroupStages = HashMap<TensorGroup, Vec<Vec<usize>>>;
+
 /// The part of a [DiscreteModel] that a tensor belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TensorGroup {
@@ -35,7 +39,6 @@ impl TensorGroup {
 
     /// The tensors of a group of intermediate tensors, in the order of their definition. Empty for
     /// the other groups.
-    #[cfg_attr(not(any(feature = "llvm", feature = "cranelift")), allow(dead_code))]
     pub(crate) fn defns<'a>(self, model: &'a DiscreteModel) -> &'a [Tensor<'a>] {
         match self {
             TensorGroup::Constant => model.constant_defns(),
@@ -51,14 +54,10 @@ impl TensorGroup {
         }
     }
 
-    /// The stages that a backend must use for each group of intermediate tensors, as positions in
-    /// the group. A barrier is necessary after each stage. Without threads there are no barriers,
+    /// The stages that a backend must use for each group of intermediate tensors. A barrier is necessary after each stage. Without threads there are no barriers,
     /// thus each group is one stage in the order of the source.
     #[cfg_attr(not(any(feature = "llvm", feature = "cranelift")), allow(dead_code))]
-    pub(crate) fn stages_for_codegen(
-        model: &DiscreteModel,
-        threaded: bool,
-    ) -> HashMap<TensorGroup, Vec<Vec<usize>>> {
+    pub(crate) fn stages_for_codegen(model: &DiscreteModel, threaded: bool) -> GroupStages {
         let graph = threaded.then(|| TensorDepGraph::new(model));
         Self::DEFINITIONS
             .into_iter()
@@ -83,8 +82,8 @@ impl TensorGroup {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReadAccess {
     /// Iteration `i` reads only the element that iteration `i` of the other tensor wrote, and the
-    /// two blocks have the same number of iterations. Thus, if the iterations of the two blocks are
-    /// divided between threads in the same way, no barrier is necessary.
+    /// two blocks have the same [ThreadPartition](super::ThreadPartition). Thus, the same thread
+    /// calculates the two iterations, and no barrier is necessary.
     SameIteration,
     /// All other reads. The other tensor must be complete before the read.
     Other,
@@ -113,17 +112,11 @@ fn iterations(block: &TensorBlock) -> Option<i64> {
     }
     let element_by_element = expr_layout.is_dense() && expr_layout.shape() == layout.shape();
     // for example the name of a state of length 1 in a scalar expression
-    let one_element =
-        layout.rank() == 0 && expr_layout.is_dense() && dense_len(expr_layout.shape()) == 1;
+    let one_element = layout.rank() == 0 && expr_layout.is_dense() && expr_layout.nnz() == 1;
     let row_contraction = layout.rank() == 1
         && expr_layout.rank() == 2
         && expr_layout.shape()[0] == layout.shape()[0];
-    (element_by_element || one_element || row_contraction).then(|| dense_len(layout.shape()))
-}
-
-/// The number of elements of a dense scalar or vector
-fn dense_len(shape: &super::Shape) -> i64 {
-    shape.iter().product::<usize>() as i64
+    (element_by_element || one_element || row_contraction).then(|| layout.nnz() as i64)
 }
 
 /// Finds all the names that an expression of `block` reads. The second value is `None` if the read
@@ -199,17 +192,21 @@ fn read_access(
         }
         // a scalar has no start index
         let start_of = |b: &TensorBlock| b.start().get(0).copied().unwrap_or(0);
-        let (offset, shape) = match source_block {
-            Some(i) => (start_of(&source.elmts()[i]), source.elmts()[i].shape()),
-            None => (0, source.shape()),
+        let (offset, len) = match source_block {
+            Some(i) => {
+                let named = &source.elmts()[i];
+                (start_of(named), named.layout().nnz())
+            }
+            None => (0, source.nnz()),
         };
-        if read.len.unwrap_or(dense_len(shape)) != n {
+        if read.len.unwrap_or(len as i64) != n {
             return None;
         }
         let start = offset + read.start;
         let mut writers = source.elmts().iter().filter(|b| start_of(b) == start);
         let writer = writers.next()?;
-        (writers.next().is_none() && iterations(writer)? == n).then_some(())
+        let same_thread = writer.thread_partition() == block.thread_partition();
+        (writers.next().is_none() && iterations(writer)? == n && same_thread).then_some(())
     };
     match same_iteration() {
         Some(()) => ReadAccess::SameIteration,
@@ -256,23 +253,32 @@ impl TensorDepGraph {
         let mut add = |group, group_tensors: &mut dyn Iterator<Item = _>| {
             tensors.extend(group_tensors.map(|tensor| (group, tensor)));
         };
-        add(TensorGroup::Constant, &mut model.constant_defns().iter());
-        add(TensorGroup::Input, &mut model.input().into_iter());
-        add(TensorGroup::InputDep, &mut model.input_dep_defns().iter());
-        add(TensorGroup::TimeDep, &mut model.time_dep_defns().iter());
-        add(TensorGroup::State, &mut std::iter::once(model.state()));
-        add(TensorGroup::StateDot, &mut model.state_dot().into_iter());
-        add(TensorGroup::StateDep, &mut model.state_dep_defns().iter());
-        add(
+        for group in [
+            TensorGroup::Constant,
+            TensorGroup::Input,
+            TensorGroup::InputDep,
+            TensorGroup::TimeDep,
+            TensorGroup::State,
+            TensorGroup::StateDot,
+            TensorGroup::StateDep,
             TensorGroup::StateDepPostF,
-            &mut model.state_dep_post_f_defns().iter(),
-        );
-        add(TensorGroup::DStateDep, &mut model.dstate_dep_defns().iter());
-        add(TensorGroup::Result, &mut model.lhs().into_iter());
-        add(TensorGroup::Result, &mut std::iter::once(model.rhs()));
-        add(TensorGroup::Result, &mut model.out().into_iter());
-        add(TensorGroup::Result, &mut model.reset().into_iter());
-        add(TensorGroup::Result, &mut model.stop().into_iter());
+            TensorGroup::DStateDep,
+            TensorGroup::Result,
+        ] {
+            match group {
+                TensorGroup::Input => add(group, &mut model.input().into_iter()),
+                TensorGroup::State => add(group, &mut std::iter::once(model.state())),
+                TensorGroup::StateDot => add(group, &mut model.state_dot().into_iter()),
+                TensorGroup::Result => {
+                    add(group, &mut model.lhs().into_iter());
+                    add(group, &mut std::iter::once(model.rhs()));
+                    add(group, &mut model.out().into_iter());
+                    add(group, &mut model.reset().into_iter());
+                    add(group, &mut model.stop().into_iter());
+                }
+                _ => add(group, &mut group.defns(model).iter()),
+            }
+        }
 
         // An expression can read a tensor by its name, or by the name of one of its blocks. Different
         // tensors can use the same block name, then a read of this name is a read of all of them.
@@ -408,18 +414,23 @@ impl fmt::Display for TensorDepGraph {
 mod tests {
     use std::collections::HashSet;
 
+    use super::super::ThreadPartition;
     use super::*;
     use crate::parser::parse_ds_string;
 
-    fn graph(defns: &str) -> TensorDepGraph {
-        let text = format!(
+    fn model_text(defns: &str) -> String {
+        format!(
             "
             in_i {{ p = 1 }}
             u_i {{ x = 1, y = 2 }}
             {defns}
             F_i {{ x, y }}
             "
-        );
+        )
+    }
+
+    fn graph(defns: &str) -> TensorDepGraph {
+        let text = model_text(defns);
         let model = parse_ds_string(&text).unwrap();
         let model = DiscreteModel::build("dep_graph", &model)
             .unwrap_or_else(|e| panic!("{}", e.as_error_message(&text)));
@@ -530,6 +541,33 @@ mod tests {
                 let names: HashSet<&str> = reads.into_iter().map(|(name, _)| name).collect();
                 assert_eq!(names, block.expr().get_dependents());
             }
+        }
+    }
+
+    #[test]
+    fn thread_partition_of_each_type_of_block() {
+        use ThreadPartition::{FirstThread, Split};
+        let sparse = "A_ij { (0,0): 1, (1,0): 2, (1,1): 3 } k_i { (0): 1, (3): 2 }";
+        let dense = "D_ij { (0:3,0:2): 1 } e_i { (0:4): 1 }";
+        for (defn, expected) in [
+            ("a { 2 * x }", FirstThread { n: 1 }),
+            ("a { t * u_i * u_i }", FirstThread { n: 2 }),
+            ("a { t * k_i * e_i }", FirstThread { n: 1 }),
+            ("a_i { 2 * u_i }", Split { n: 2 }),
+            ("a_i { (0:5): t }", Split { n: 1 }),
+            ("a_i { D_ij * u_j }", Split { n: 3 }),
+            ("a_i { A_ij * u_j }", Split { n: 2 }),
+            ("a_i { t * k_i }", Split { n: 2 }),
+            ("a_ij { t * A_ij }", Split { n: 3 }),
+            ("a_ij { (0..4,0..4): t }", Split { n: 1 }),
+        ] {
+            let text = format!("{sparse} {dense} {defn}");
+            let model = model_text(&text);
+            let model = parse_ds_string(&model).unwrap();
+            let model = DiscreteModel::build("partition", &model).unwrap();
+            let tensors = TensorGroup::DEFINITIONS.map(|g| g.defns(&model)).concat();
+            let a = tensors.iter().find(|t| t.name() == "a").unwrap();
+            assert_eq!(a.elmts()[0].thread_partition(), expected, "{defn}");
         }
     }
 

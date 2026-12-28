@@ -3798,6 +3798,7 @@ mod tests {
         sparse_mat_vec_mul2: "A_ij { (0, 1): 4, (1, 0): 2 } b_i { (1): 5 } c_j { (0:1): 1, (1:2): 1 } r_i { A_ij * (b_j + c_j) }" expect "r" vec![24.0, 2.0],
         sparse_mat_vec_mul: "A_ij { (1, 1): 2 } b_j { (1): 3 } r_i { A_ij * b_j }" expect "r" vec![6.0],
         sparse_broadcast_to_sparse: "A_i { (1): 2 } B_ij { (0:2, 0:2): A_i }" expect "B" vec![2.0],
+        sparse_broadcast_to_sparse2: "A_i { (0): 1, (2): 3 } B_ij { (0:3, 0:4): 2 * A_i }" expect "B" vec![2.0, 6.0],
         sparse_broadcast_to_sparse_add: "A_i { (1): 2 } C_ij { (1, 1): 1 } B_ij { (0:2, 0:2): A_i + C_ij }" expect "B" vec![2.0, 3.0],
         sparse_contract_to_sparse: "A_ij { (1, 1): 2 } B_i { A_ij }" expect "B" vec![2.0],
         diag_sparse_add: "A_ij { (0..2, 0..2): 1 } B_ij { (1, 1): 3 } R_ij { A_ij + B_ij }" expect "R" vec![1.0, 4.0],
@@ -4661,6 +4662,7 @@ mod tests {
 
         // contractions to a scalar in an input-, a time- and a state-dependent tensor
         pub fn scalar_contraction_text(n: usize) -> String {
+            let last = n - 1;
             format!(
                 "
                 in_i {{ a = 1, b = 3 }}
@@ -4671,16 +4673,18 @@ mod tests {
                 w_i {{ t * a * o_i }}
                 q {{ w_i * k_i }}
                 r {{ y_i * y_i }}
-                F_i {{ (p + q + r) * y_i }}
-                reset_i {{ (p + r) * y_i }}
+                z_i {{ (0): 1, ({last}): 2 }}
+                s {{ z_i * y_i }}
+                F_i {{ (p + q + r + s) * y_i }}
+                reset_i {{ (p + r + s) * y_i }}
                 stop_i {{ (q + r) * y_i - 2 }}
-                out_i {{ p, q, r }}
+                out_i {{ p, q, r, s }}
                 "
             )
         }
 
-        /// The tensors of each group are in more than one stage, and are not in the order of the
-        /// stages. The state-dependent stages are `[c, e, h]`, `[d, f]` and `[g]`.
+        /// Long chains of tensors that read each other element by element. Each thread calculates
+        /// its elements of a full chain, with no barrier between the tensors.
         pub fn stages_text(n: usize) -> String {
             format!(
                 "
@@ -4867,6 +4871,24 @@ mod tests {
             dp
         }
 
+        /// The result of the primal function of `target`
+        pub fn primal<M: CodegenModuleCompile + CodegenModuleJit>(
+            c: &Case<M>,
+            target: Target,
+            u: &[f64],
+            p: &[f64],
+        ) -> Vec<f64> {
+            let mut data = data_at(c, p);
+            let mut rr = vec![0.0; out_len(c, target)];
+            match target {
+                Target::Rhs => c.rhs(T0, u, &mut data, &mut rr),
+                Target::Out => c.calc_out(T0, u, &mut data, &mut rr),
+                Target::Reset => c.reset(T0, u, &mut data, &mut rr),
+                Target::Stop => c.calc_stop(T0, u, &mut data, &mut rr),
+            }
+            rr
+        }
+
         // forward, in the state direction `a_u` and the data direction `ddata`
         pub fn grad<M: CodegenModuleCompile + CodegenModuleJit>(
             c: &Case<M>,
@@ -4994,17 +5016,7 @@ mod tests {
                 c.n = n;
                 for target in [Target::Rhs, Target::Out, Target::Reset, Target::Stop] {
                     let len = out_len(&c, target);
-                    let primal = |u: &[f64], p: &[f64]| {
-                        let mut data = data_at(&c, p);
-                        let mut rr = vec![0.0; len];
-                        match target {
-                            Target::Rhs => c.rhs(T0, u, &mut data, &mut rr),
-                            Target::Out => c.calc_out(T0, u, &mut data, &mut rr),
-                            Target::Reset => c.reset(T0, u, &mut data, &mut rr),
-                            Target::Stop => c.calc_stop(T0, u, &mut data, &mut rr),
-                        }
-                        rr
-                    };
+                    let primal = |u: &[f64], p: &[f64]| primal(&c, target, u, p);
                     let name = |f: &str| format!("{target:?} {f} N={n}");
 
                     // the input-dependent tensors also need a tangent
@@ -5042,19 +5054,18 @@ mod tests {
             let serial = case(CompilerMode::SingleThreaded);
             let threaded = case(CompilerMode::MultiThreaded(Some(4)));
             for target in [Target::Rhs, Target::Out, Target::Reset, Target::Stop] {
-                let eval = |c: &Case<M>| {
-                    let mut data = data_at(c, &[0.8, 1.3]);
-                    let mut rr = vec![0.0; out_len(c, target)];
-                    match target {
-                        Target::Rhs => c.rhs(T0, u, &mut data, &mut rr),
-                        Target::Out => c.calc_out(T0, u, &mut data, &mut rr),
-                        Target::Reset => c.reset(T0, u, &mut data, &mut rr),
-                        Target::Stop => c.calc_stop(T0, u, &mut data, &mut rr),
-                    }
-                    rr
-                };
+                let eval = |c| primal(c, target, u, &[0.8, 1.3]);
                 assert_close(&eval(&threaded), &eval(&serial), &format!("{target:?}"));
             }
+        }
+
+        /// Checks the primal and the first-order functions with 4 threads, for a model with `n`
+        /// states
+        #[cfg(feature = "rayon")]
+        fn threaded_check<M: CodegenModuleCompile + CodegenModuleJit>(text: &str, n: usize) {
+            let u = direction(n, 0.4);
+            threaded_primal_check::<M>(text, &u);
+            first_order_check::<M>(text, &u, &[0], CompilerMode::MultiThreaded(Some(4)));
         }
 
         macro_rules! first_order_tests {
@@ -5099,65 +5110,25 @@ mod tests {
 
                     #[cfg(feature = "rayon")]
                     #[test]
-                    fn stages_threaded_primal() {
-                        threaded_primal_check::<$module>(&stages_text(40), &direction(40, 0.4));
+                    fn stages_threaded() {
+                        threaded_check::<$module>(&stages_text(40), 40);
                     }
 
                     #[cfg(feature = "rayon")]
                     #[test]
-                    fn first_order_stages_threaded() {
-                        let mode = CompilerMode::MultiThreaded(Some(4));
-                        first_order_check::<$module>(
-                            &stages_text(40),
-                            &direction(40, 0.4),
-                            &[0],
-                            mode,
-                        );
-                    }
-
-                    #[cfg(feature = "rayon")]
-                    #[test]
-                    fn merged_stages_threaded_primal() {
-                        // with 4 states, some blocks have fewer elements than there are threads
-                        for n in [4, 40] {
-                            threaded_primal_check::<$module>(
-                                &merged_stages_text(n),
-                                &direction(n, 0.4),
-                            );
-                        }
-                    }
-
-                    #[cfg(feature = "rayon")]
-                    #[test]
-                    fn first_order_merged_stages_threaded() {
-                        let mode = CompilerMode::MultiThreaded(Some(4));
-                        first_order_check::<$module>(
-                            &merged_stages_text(40),
-                            &direction(40, 0.4),
-                            &[0],
-                            mode,
-                        );
-                    }
-
-                    #[cfg(feature = "rayon")]
-                    #[test]
-                    fn scalar_contraction_threaded_primal() {
+                    fn merged_stages_threaded() {
+                        threaded_check::<$module>(&merged_stages_text(40), 40);
+                        // some blocks have fewer elements than there are threads
                         threaded_primal_check::<$module>(
-                            &scalar_contraction_text(40),
-                            &direction(40, 0.4),
+                            &merged_stages_text(4),
+                            &direction(4, 0.4),
                         );
                     }
 
                     #[cfg(feature = "rayon")]
                     #[test]
-                    fn first_order_scalar_contraction_threaded() {
-                        let mode = CompilerMode::MultiThreaded(Some(4));
-                        first_order_check::<$module>(
-                            &scalar_contraction_text(40),
-                            &direction(40, 0.4),
-                            &[0],
-                            mode,
-                        );
+                    fn scalar_contraction_threaded() {
+                        threaded_check::<$module>(&scalar_contraction_text(40), 40);
                     }
                 }
             };

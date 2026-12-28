@@ -56,6 +56,11 @@ use crate::execution::object::ObjectModule;
 use crate::execution::scalar::RealType;
 use crate::execution::{DataLayout, Translation, TranslationFrom, TranslationTo};
 use lazy_static::lazy_static;
+
+#[path = "gpu.rs"]
+mod gpu;
+pub(crate) use gpu::KERNEL_FUNCTIONS;
+use gpu::NVPTX_TRIPLE;
 use std::sync::Mutex;
 
 lazy_static! {
@@ -88,20 +93,22 @@ impl LlvmModule {
         real_type: RealType,
         debug: bool,
         constants_use_jit: bool,
+        gpu_arch: Option<&str>,
     ) -> Result<Self> {
         let initialization_config = &InitializationConfig::default();
         Target::initialize_all(initialization_config);
         let host_triple = Triple::host();
-        let (triple_str, native) = match triple {
-            Some(ref triple) => (triple.to_string(), false),
-            None => (host_triple.to_string(), true),
+        let (triple_str, native) = match (gpu_arch, triple) {
+            (Some(_), _) => (NVPTX_TRIPLE.to_string(), false),
+            (None, Some(ref triple)) => (triple.to_string(), false),
+            (None, None) => (host_triple.to_string(), true),
         };
         let triple = TargetTriple::create(triple_str.as_str());
-        let target = Target::from_triple(&triple).unwrap();
+        let target = Target::from_triple(&triple).map_err(|e| anyhow!("{}", e))?;
         let cpu = if native {
             TargetMachine::get_host_cpu_name().to_string()
         } else {
-            "generic".to_string()
+            gpu_arch.unwrap_or("generic").to_string()
         };
         let features = if native {
             TargetMachine::get_host_cpu_features().to_string()
@@ -160,7 +167,14 @@ impl LlvmModule {
             int_size_bits,
             debug,
             constants_use_jit,
+            gpu_arch.is_some(),
         )?;
+        if gpu_arch.is_some() {
+            codegen.module.set_triple(&triple);
+            codegen
+                .module
+                .set_data_layout(&pinned.machine.get_target_data().get_data_layout());
+        }
         let codegen = unsafe { std::mem::transmute::<CodeGen<'_>, CodeGen<'static>>(codegen) };
         unsafe { pinned.inner.as_mut().get_unchecked_mut().codegen = Some(codegen) };
         Ok(pinned)
@@ -402,8 +416,65 @@ impl CodegenModuleCompile for LlvmModule {
         real_type: RealType,
         code: Option<&str>,
     ) -> Result<Self> {
+        Self::compile(model, options, triple, real_type, code, None)
+    }
+}
+
+/// A model compiled to PTX for a CUDA device, see [LlvmModule::to_ptx].
+pub struct PtxModule {
+    pub ptx: String,
+    /// `(n_states, n_inputs, n_outputs, n_data, n_stop, has_mass, has_reset)`, as
+    /// [crate::Compiler::get_dims].
+    pub dims: (usize, usize, usize, usize, usize, bool, bool),
+}
+
+impl LlvmModule {
+    /// Compiles `model` to PTX for the CUDA architecture `arch` (e.g. `sm_80`).
+    ///
+    /// Every function is threaded, the threads of a lane being threads of one block, so the
+    /// second-order functions are not compiled. Each function `f` has an entry point
+    /// `f_kernel`, see [CodeGen] for its args.
+    pub fn to_ptx(
+        model: &DiscreteModel,
+        options: CompilerOptions,
+        real_type: RealType,
+        arch: &str,
+        code: Option<&str>,
+    ) -> Result<PtxModule> {
+        let module = Self::compile(model, options, None, real_type, code, Some(arch))?;
+        let buffer = module
+            .machine
+            .write_to_memory_buffer(module.codegen().module(), FileType::Assembly)
+            .map_err(|e| anyhow!("Failed to emit PTX: {}", e))?;
+        let ptx = String::from_utf8_lossy(buffer.as_slice())
+            .trim_end_matches('\0')
+            .to_string();
+        Ok(PtxModule {
+            ptx,
+            dims: module.codegen().dims(model),
+        })
+    }
+
+    fn compile(
+        model: &DiscreteModel,
+        mut options: CompilerOptions,
+        triple: Option<Triple>,
+        real_type: RealType,
+        code: Option<&str>,
+        gpu_arch: Option<&str>,
+    ) -> Result<Self> {
+        let gpu = gpu_arch.is_some();
+        if gpu {
+            if options.second_order {
+                return Err(anyhow!(
+                    "second-order autodiff is not supported for CUDA devices"
+                ));
+            }
+            // the constants are computed now and stored in the module
+            options.constants_use_jit = false;
+        }
         let thread_dim = options.mode.thread_dim(model.state().nnz());
-        let threaded = thread_dim > 1;
+        let threaded = gpu || thread_dim > 1;
         if (unsafe { LLVMIsMultithreaded() } <= 0) {
             return Err(anyhow!(
                 "LLVM is not compiled with multithreading support, but this codegen module requires it."
@@ -424,6 +495,7 @@ impl CodegenModuleCompile for LlvmModule {
             real_type,
             options.debug,
             constants_use_jit,
+            gpu_arch,
         )?;
 
         let set_u0 = module.codegen_mut().compile_set_u0(model, code)?;
@@ -897,6 +969,9 @@ impl CodegenModuleCompile for LlvmModule {
             )?;
         }
 
+        if gpu {
+            module.codegen_mut().finalise_gpu()?;
+        }
         module.post_autodiff_optimisation()?;
         Ok(module)
     }
@@ -1091,6 +1166,8 @@ pub struct CodeGen<'ctx> {
     layout: DataLayout,
     globals: Globals<'ctx>,
     threaded: bool,
+    /// Compiling for a CUDA device: the threads of a lane are the threads of a block.
+    gpu: bool,
     stages: GroupStages,
 }
 
@@ -1154,6 +1231,7 @@ impl<'ctx> CodeGen<'ctx> {
         int_size_bits: u64,
         debug: bool,
         constants_use_jit: bool,
+        gpu: bool,
     ) -> Result<Self> {
         let builder = context.create_builder();
         let layout = DataLayout::new(model)?;
@@ -1185,7 +1263,8 @@ impl<'ctx> CodeGen<'ctx> {
             &module,
             int_type,
             real_type,
-            threaded,
+            // the device synchronises with a barrier instruction, not a counter
+            threaded && !gpu,
             constants_use_jit,
         );
         let real_ptr_type = Self::pointer_type(context, real_type.into());
@@ -1208,13 +1287,16 @@ impl<'ctx> CodeGen<'ctx> {
             int_ptr_type,
             globals,
             threaded,
+            gpu,
             stages: TensorGroup::stages_for_codegen(model, threaded),
             ptr_size_bits,
             real_size_bits,
             int_size_bits,
         };
         if threaded {
-            ret.compile_barrier_init()?;
+            if !gpu {
+                ret.compile_barrier_init()?;
+            }
             ret.compile_barrier()?;
             ret.compile_barrier_grad()?;
             // todo: think I can remove this unless I want to call enzyme using a llvm pass
@@ -1565,6 +1647,14 @@ impl<'ctx> CodeGen<'ctx> {
         count: IntValue<'ctx>,
         barrier_done_block: BasicBlock<'ctx>,
     ) -> Result<FunctionValue<'ctx>> {
+        if self.gpu {
+            self.jit_block_barrier()?;
+            self.builder
+                .build_unconditional_branch(barrier_done_block)?;
+            self.builder.position_at_end(barrier_done_block);
+            self.builder.build_return(None)?;
+            return Ok(function);
+        }
         let thread_counter = self.globals.thread_counter.unwrap().as_pointer_value();
         let wait_loop_block = self.context.append_basic_block(function, "wait_loop");
 
@@ -1773,7 +1863,14 @@ impl<'ctx> CodeGen<'ctx> {
                     thread_dim,
                     "end",
                 )?;
-                (start, end)
+                if self.gpu {
+                    // a padding thread, with `thread_id == thread_dim`, gets no elements
+                    let start = self.build_umin(start, size, "start_clamped")?;
+                    let end = self.build_umin(end, size, "end_clamped")?;
+                    (start, end)
+                } else {
+                    (start, end)
+                }
             }
         };
 
@@ -4645,6 +4742,19 @@ impl<'ctx> CodeGen<'ctx> {
         }
     }
 
+    /// `(n_states, n_inputs, n_outputs, n_data, n_stop, has_mass, has_reset)`
+    pub fn dims(&self, model: &DiscreteModel) -> (usize, usize, usize, usize, usize, bool, bool) {
+        (
+            model.state().nnz(),
+            model.input().map(|inp| inp.nnz()).unwrap_or(0),
+            model.out().map(|out| out.nnz()).unwrap_or(0),
+            self.layout.data().len(),
+            model.stop().map(|stop| stop.nnz()).unwrap_or(0),
+            model.lhs().is_some(),
+            model.reset().is_some(),
+        )
+    }
+
     pub fn compile_get_dims(&mut self, model: &DiscreteModel) -> Result<FunctionValue<'ctx>> {
         self.clear();
         let fn_arg_names = &[
@@ -4681,26 +4791,24 @@ impl<'ctx> CodeGen<'ctx> {
 
         self.insert_indices();
 
-        let number_of_states = model.state().nnz() as u64;
-        let number_of_inputs = model.input().map(|inp| inp.nnz()).unwrap_or(0) as u64;
-        let number_of_outputs = match model.out() {
-            Some(out) => out.nnz() as u64,
-            None => 0,
-        };
-        let number_of_stop = if let Some(stop) = model.stop() {
-            stop.nnz() as u64
-        } else {
-            0
-        };
-        let has_mass = match model.lhs().is_some() {
-            true => 1u64,
-            false => 0u64,
-        };
-        let has_reset = match model.reset().is_some() {
-            true => 1u64,
-            false => 0u64,
-        };
-        let data_len = self.layout.data().len() as u64;
+        let (
+            number_of_states,
+            number_of_inputs,
+            number_of_outputs,
+            data_len,
+            number_of_stop,
+            has_mass,
+            has_reset,
+        ) = self.dims(model);
+        let [number_of_states, number_of_inputs, number_of_outputs, data_len, number_of_stop] = [
+            number_of_states,
+            number_of_inputs,
+            number_of_outputs,
+            data_len,
+            number_of_stop,
+        ]
+        .map(|n| n as u64);
+        let (has_mass, has_reset) = (has_mass as u64, has_reset as u64);
         self.builder.build_store(
             *self.get_param("states"),
             self.int_type.const_int(number_of_states, false),

@@ -6,6 +6,7 @@ use cranelift_module::{DataDescription, DataId, FuncId, FuncOrDataId, Linkage, M
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use std::collections::HashMap;
 use std::iter::zip;
+use std::mem::ManuallyDrop;
 use std::sync::{Mutex, MutexGuard};
 use target_lexicon::{Endianness, PointerWidth, Triple};
 
@@ -31,7 +32,7 @@ pub struct CraneliftModule<M: Module> {
     ctx: codegen::Context,
 
     /// The module, with the object backend.
-    module: Mutex<M>,
+    module: ManuallyDrop<Mutex<M>>,
 
     emitted_object: Mutex<Option<Vec<u8>>>,
 
@@ -49,6 +50,17 @@ pub struct CraneliftModule<M: Module> {
     int_ptr_type: types::Type,
     threaded: bool,
     stages: GroupStages,
+
+    /// Releases the module, freeing JIT memory for a `JITModule`
+    free_module: fn(M),
+}
+
+impl<M: Module> Drop for CraneliftModule<M> {
+    fn drop(&mut self) {
+        // SAFETY: `module` is not used again
+        let module = unsafe { ManuallyDrop::take(&mut self.module) };
+        (self.free_module)(module.into_inner().unwrap_or_else(|e| e.into_inner()));
+    }
 }
 
 pub type CraneliftJitModule = CraneliftModule<JITModule>;
@@ -570,7 +582,7 @@ impl<M: Module> CraneliftModule<M> {
         let mut ret = Self {
             builder_context: FunctionBuilderContext::new(),
             ctx: module.make_context(),
-            module: Mutex::new(module),
+            module: ManuallyDrop::new(Mutex::new(module)),
             emitted_object: Mutex::new(None),
             indices_id,
             constants_id,
@@ -584,6 +596,7 @@ impl<M: Module> CraneliftModule<M> {
             threaded,
             stages: TensorGroup::stages_for_codegen(model, threaded),
             thread_counter,
+            free_module: drop,
         };
         if threaded {
             ret.compile_barrier_init()?;
@@ -1183,20 +1196,23 @@ impl CodegenModuleCompile for CraneliftModule<JITModule> {
 
         // code and data refer to each other with 32-bit offsets, so they must be within 2 GiB:
         // one reserved region keeps them together, where separate mappings can land far apart.
-        // ponytail: 1 GiB of address space per module, never freed (like the default provider's
-        // pages); free it on drop if a process makes very many modules
-        let arena = ArenaMemoryProvider::new_with_size(1 << 30)
+        // Windows commits the whole region. ponytail: fixed 64 MiB (the DFN model uses 0.3 MiB),
+        // size it from the model if one runs out
+        let arena = ArenaMemoryProvider::new_with_size(64 << 20)
             .map_err(|e| anyhow!("Failed to reserve JIT memory: {e}"))?;
         builder.memory_provider(Box::new(arena));
         let module = JITModule::new(builder);
-        Self::new(
+        let mut ret = Self::new(
             triple,
             model,
             threaded,
             module,
             real_type,
             options.constants_use_jit,
-        )
+        )?;
+        // SAFETY: the compiled functions are only called while this module is alive
+        ret.free_module = |module| unsafe { module.free_memory() };
+        Ok(ret)
     }
 }
 

@@ -8,6 +8,28 @@ use super::{ArcLayout, Layout, Shape};
 
 pub type Index = Array1<i64>;
 
+/// How the iterations of the outer loop of a block are divided between threads.
+///
+/// All backends must use [TensorBlock::thread_partition] for the range of a thread, because
+/// [super::TensorDepGraph] removes the barrier between two blocks if they have the same partition,
+/// and each iteration reads only what the same iteration wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadPartition {
+    /// The first thread calculates all `n` iterations
+    FirstThread { n: usize },
+    /// Thread `k` calculates the iterations from `k * n / threads` to `(k + 1) * n / threads`
+    Split { n: usize },
+}
+
+impl ThreadPartition {
+    /// The number of iterations of the outer loop
+    pub fn n(&self) -> usize {
+        match *self {
+            ThreadPartition::FirstThread { n } | ThreadPartition::Split { n } => n,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 // F(t, u, u_dot) = G(t, u)
 pub struct TensorBlock<'s> {
@@ -110,6 +132,29 @@ impl<'s> TensorBlock<'s> {
 
     pub fn expr_layout(&self) -> &ArcLayout {
         &self.expr_layout
+    }
+
+    pub fn thread_partition(&self) -> ThreadPartition {
+        let (layout, expr_layout) = (&self.layout, &self.expr_layout);
+        let first_axis = expr_layout.shape().get(0).copied().unwrap_or(1);
+        if layout.rank() == 0 {
+            // a scalar, or a sum to a scalar: threads cannot add to the same sum
+            let n = if expr_layout.is_sparse() {
+                1
+            } else {
+                first_axis
+            };
+            ThreadPartition::FirstThread { n }
+        } else if expr_layout.is_dense() {
+            ThreadPartition::Split { n: first_axis }
+        } else if expr_layout.is_sparse() && expr_layout.rank() > layout.rank() {
+            // a contraction, for example a matrix-vector product: one iteration for each output row
+            ThreadPartition::Split { n: layout.nnz() }
+        } else {
+            ThreadPartition::Split {
+                n: expr_layout.nnz(),
+            }
+        }
     }
 
     pub fn name(&self) -> Option<&str> {

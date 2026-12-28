@@ -2,6 +2,7 @@ use anyhow::{anyhow, Result};
 use ndarray::s;
 use std::{
     cmp::min,
+    collections::HashMap,
     convert::AsRef,
     fmt,
     hash::{Hash, Hasher},
@@ -450,10 +451,17 @@ impl Layout {
         let is_multiply = if let Some(op) = op { op == '*' } else { false };
         let is_multiply_or_divide = is_multiply || is_divide;
 
-        let mut broadcasted_layouts: Vec<Layout> = layouts
-            .iter()
-            .map(|l| l.broadcast_to_shape(&shape))
-            .collect();
+        let mut broadcasted_layouts: Vec<Layout> = match &layouts[..] {
+            // the dependencies of a product are only at the nonzeros of both operands
+            [left, right] if is_multiply_or_divide => vec![
+                left.broadcast_to_shape_of_product(&shape, right),
+                right.broadcast_to_shape_of_product(&shape, left),
+            ],
+            _ => layouts
+                .iter()
+                .map(|l| l.broadcast_to_shape(&shape))
+                .collect(),
+        };
 
         let mut ret = broadcasted_layouts.pop().unwrap();
         if is_call {
@@ -1156,6 +1164,48 @@ impl Layout {
     /// if we are decreasing the rank, then we can only remove dense axes
     /// if any axis is being broadcasted, then it must be size 1 in the original layout
     pub fn broadcast_to_shape(&self, shape: &Shape) -> Self {
+        self.broadcast_to_shape_at(shape, None)
+    }
+
+    /// The same as [Self::broadcast_to_shape], for an operand of a product with `other`. This does
+    /// not make the dependencies at the zeros of `other`, because [Self::intersect] removes them.
+    /// For a sparse matrix-vector product, this is the difference between the number of nonzeros
+    /// and the number of elements of the matrix.
+    fn broadcast_to_shape_of_product(&self, shape: &Shape, other: &Layout) -> Self {
+        let has_deps = !self.state_deps.is_empty() || !self.input_deps.is_empty();
+        let is_broadcast = (0..shape.len()).any(|axis| self.is_broadcast_axis(axis, shape));
+        // the product of two diagonal layouts keeps all the dependencies
+        let has_zeros = other.is_sparse() || (other.is_diagonal() && self.is_dense());
+        // a dense axis of `other` has no zeros, and an additional axis is always dense
+        let has_dense_axes = other.n_dense_axes > 0 || other.rank() < shape.len();
+        if !has_deps || !is_broadcast || !has_zeros || has_dense_axes {
+            return self.broadcast_to_shape(shape);
+        }
+        if other.is_sparse() && other.shape == *shape {
+            return self.broadcast_to_shape_at(shape, Some(&other.indices));
+        }
+        let other = Layout {
+            indices: other.indices.clone(),
+            values: None,
+            state_deps: Vec::new(),
+            input_deps: Vec::new(),
+            shape: other.shape.clone(),
+            kind: other.kind.clone(),
+            n_dense_axes: other.n_dense_axes,
+        }
+        .broadcast_to_shape(shape);
+        let nonzeros: Vec<Index> = other.indices().collect();
+        self.broadcast_to_shape_at(shape, Some(&nonzeros))
+    }
+
+    /// True if a broadcast to `shape` repeats this layout along `axis`
+    fn is_broadcast_axis(&self, axis: usize, shape: &Shape) -> bool {
+        axis >= self.rank() || (self.shape[axis] == 1 && shape[axis] != 1)
+    }
+
+    /// Broadcasts to `shape`. If `nonzeros` is given, then the broadcast dependencies are only
+    /// at these indices, and there must be at least one broadcast axis.
+    fn broadcast_to_shape_at(&self, shape: &Shape, nonzeros: Option<&[Index]>) -> Self {
         for i in 0..min(self.rank(), shape.len()) {
             if self.shape[i] != shape[i] && self.shape[i] != 1 {
                 panic!(
@@ -1166,7 +1216,7 @@ impl Layout {
         }
         let mut indices = self.indices.clone();
         let broadcast_axes: Vec<usize> = (0..shape.len())
-            .filter(|&i| i >= self.shape.len() || (self.shape[i] == 1 && self.shape[i] != shape[i]))
+            .filter(|&i| self.is_broadcast_axis(i, shape))
             .collect();
         let broadcast_sparse_axes = broadcast_axes
             .iter()
@@ -1194,6 +1244,24 @@ impl Layout {
         // sort the indices in standard ordering
         indices.sort_by(Self::cmp_index);
 
+        // for each broadcast axis, the positions of the nonzeros on each line along this axis. The
+        // key is the position in `shape` of the start of the line
+        let lines = nonzeros.map(|nonzeros| {
+            broadcast_axes
+                .iter()
+                .map(|&axis| {
+                    let stride: usize = shape.iter().skip(axis + 1).product();
+                    let mut lines: HashMap<usize, Vec<i64>> = HashMap::new();
+                    for index in nonzeros {
+                        let j = index[axis];
+                        let start = Self::ravel_index(index, shape) - j as usize * stride;
+                        lines.entry(start).or_default().push(j);
+                    }
+                    lines
+                })
+                .collect::<Vec<_>>()
+        });
+
         // any layout needs to adjust its dependencies due to broadcasting
         let new_rank = shape.len();
         let (state_deps, input_deps) = self.remap_self_dependencies(|idx| {
@@ -1202,6 +1270,18 @@ impl Layout {
                 if i < new_rank {
                     base_idx[i] = *v;
                 }
+            }
+            if let Some(lines) = &lines {
+                let start = Self::ravel_index(&base_idx, shape);
+                let mut new_indices = Vec::new();
+                for (lines, &axis) in zip(lines, &broadcast_axes) {
+                    for &j in lines.get(&start).into_iter().flatten() {
+                        let mut new_bi = base_idx.clone();
+                        new_bi[axis] = j;
+                        new_indices.push(new_bi);
+                    }
+                }
+                return new_indices;
             }
             let mut new_broadcast_indices = vec![base_idx.clone()];
             for &axis in broadcast_axes.iter() {
@@ -2167,5 +2247,78 @@ mod tests {
             same_layout.state_deps,
             vec![(Index::from(vec![0]), 0), (Index::from(vec![1]), 1),]
         );
+    }
+
+    /// A product does not make the dependencies at the zeros of the other operand. The result must
+    /// be the same as if it makes all of them, and then removes those at the zeros.
+    #[test]
+    fn test_product_deps_same_as_full_broadcast() {
+        let (n, m) = (4_usize, 5_usize);
+        // give each nonzero 2 state dependencies and 1 input dependency
+        let with_deps = |mut layout: Layout| {
+            let indices: Vec<Index> = layout.indices().collect();
+            for (k, index) in indices.into_iter().enumerate() {
+                layout.state_deps.push((index.clone(), k));
+                layout.state_deps.push((index.clone(), k + 7));
+                layout.input_deps.push((index, k % 3));
+            }
+            layout
+        };
+        let sparse = |f: &dyn Fn(usize, usize) -> bool, rows: usize, cols: usize| {
+            let indices = (0..rows)
+                .flat_map(|i| (0..cols).map(move |j| (i, j)))
+                .filter(|&(i, j)| f(i, j))
+                .map(|(i, j)| Index::from(vec![i as i64, j as i64]))
+                .collect();
+            Layout::sparse(indices, Shape::from(vec![rows, cols]))
+        };
+        let layouts = |rows: usize, cols: usize| {
+            vec![
+                sparse(&|i, j| (i + 2 * j) % 3 == 0, rows, cols),
+                // an empty row and an empty column
+                sparse(&|i, j| i != 1 && j != 2 && i <= j, rows, cols),
+                Layout::dense(Shape::from(vec![rows, cols])),
+                Layout::dense(Shape::from(vec![rows, 1])),
+                Layout::dense(Shape::from(vec![1, cols])),
+                Layout::dense(Shape::from(vec![1, 1])),
+                Layout::dense(Shape::from(vec![rows])),
+                Layout::new_scalar(),
+            ]
+        };
+        let mut square = layouts(n, n);
+        square.push(Layout::diagonal(Shape::from(vec![n, n])));
+
+        let mut n_checked = 0;
+        for layouts in [layouts(n, m), square] {
+            for left in &layouts {
+                for right in &layouts {
+                    for (left, right) in [
+                        (with_deps(left.clone()), with_deps(right.clone())),
+                        (with_deps(left.clone()), right.clone()),
+                        (left.clone(), with_deps(right.clone())),
+                    ] {
+                        let shape = broadcast_shapes(&[&left.shape, &right.shape]).unwrap();
+                        let expected = Layout::intersect(
+                            right.broadcast_to_shape(&shape),
+                            left.broadcast_to_shape(&shape),
+                        );
+                        for op in ['*', '/'] {
+                            // some divisions are not valid
+                            let layouts = vec![left.clone(), right.clone()];
+                            let Ok(actual) = Layout::broadcast(layouts, Some(op)) else {
+                                assert_eq!(op, '/');
+                                continue;
+                            };
+                            let name = format!("{left} {op} {right}");
+                            assert_eq!(actual.state_deps, expected.state_deps, "{name}");
+                            assert_eq!(actual.input_deps, expected.input_deps, "{name}");
+                            assert!(actual.indices().eq(expected.indices()), "{name}");
+                            n_checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(n_checked > 400);
     }
 }

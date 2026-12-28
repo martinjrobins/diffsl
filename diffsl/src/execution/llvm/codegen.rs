@@ -24,6 +24,7 @@ use inkwell::{
 use llvm_sys::core::{
     LLVMBuildCall2, LLVMGetArgOperand, LLVMGetBasicBlockParent, LLVMGetGlobalParent,
     LLVMGetInstructionParent, LLVMGetNamedFunction, LLVMGlobalGetValueType, LLVMIsMultithreaded,
+    LLVMSetMetadata,
 };
 use llvm_sys::prelude::{LLVMBuilderRef, LLVMValueRef};
 use pest::Span;
@@ -34,7 +35,9 @@ use std::pin::Pin;
 use target_lexicon::Triple;
 
 use crate::ast::{Ast, AstKind, StringSpan};
-use crate::discretise::{DiscreteModel, Tensor, TensorBlock};
+use crate::discretise::{
+    DiscreteModel, GroupStages, Tensor, TensorBlock, TensorGroup, ThreadPartition,
+};
 use crate::enzyme::{
     CConcreteType_DT_Anything, CConcreteType_DT_Double, CConcreteType_DT_Float,
     CConcreteType_DT_Integer, CConcreteType_DT_Pointer, CDerivativeMode_DEM_ForwardMode,
@@ -192,7 +195,11 @@ impl LlvmModule {
 
         //let passes = "default<O2>";
         let passes_base = "annotation2metadata,forceattrs,inferattrs,coro-early,function<eager-inv>(lower-expect,simplifycfg<bonus-inst-threshold=1;no-forward-switch-cond;no-switch-range-to-icmp;no-switch-to-lookup;keep-loops;no-hoist-common-insts;no-sink-common-insts>,early-cse<>),openmp-opt,ipsccp,called-value-propagation,globalopt,function(mem2reg),function<eager-inv>(instcombine,simplifycfg<bonus-inst-threshold=1;no-forward-switch-cond;switch-range-to-icmp;no-switch-to-lookup;keep-loops;no-hoist-common-insts;no-sink-common-insts>),require<globals-aa>,function(invalidate<aa>),require<profile-summary>,cgscc(devirt<4>(inline<only-mandatory>,inline,function-attrs,openmp-opt-cgscc,function<eager-inv>(early-cse<memssa>,speculative-execution,jump-threading,correlated-propagation,simplifycfg<bonus-inst-threshold=1;no-forward-switch-cond;switch-range-to-icmp;no-switch-to-lookup;keep-loops;no-hoist-common-insts;no-sink-common-insts>,instcombine,libcalls-shrinkwrap,tailcallelim,simplifycfg<bonus-inst-threshold=1;no-forward-switch-cond;switch-range-to-icmp;no-switch-to-lookup;keep-loops;no-hoist-common-insts;no-sink-common-insts>,reassociate,require<opt-remark-emit>,loop-mssa(loop-instsimplify,loop-simplifycfg,licm<no-allowspeculation>,loop-rotate,licm<allowspeculation>,simple-loop-unswitch<no-nontrivial;trivial>),simplifycfg<bonus-inst-threshold=1;no-forward-switch-cond;switch-range-to-icmp;no-switch-to-lookup;keep-loops;no-hoist-common-insts;no-sink-common-insts>,instcombine,loop(loop-idiom,indvars,loop-deletion),vector-combine,mldst-motion<no-split-footer-bb>,gvn<>,sccp,bdce,instcombine,jump-threading,correlated-propagation,adce,memcpyopt,dse,loop-mssa(licm<allowspeculation>),coro-elide,simplifycfg<bonus-inst-threshold=1;no-forward-switch-cond;switch-range-to-icmp;no-switch-to-lookup;keep-loops;hoist-common-insts;sink-common-insts>,instcombine),coro-split)),deadargelim,coro-cleanup,globalopt,globaldce,elim-avail-extern,rpo-function-attrs,recompute-globalsaa,function<eager-inv>(float2int,lower-constant-intrinsics,loop(loop-rotate,loop-deletion),loop-distribute,inject-tli-mappings,loop-load-elim,instcombine,simplifycfg<bonus-inst-threshold=1;forward-switch-cond;switch-range-to-icmp;switch-to-lookup;no-keep-loops;hoist-common-insts;sink-common-insts>,vector-combine,instcombine,transform-warning,instcombine,require<opt-remark-emit>,loop-mssa(licm<allowspeculation>),alignment-from-assumptions,loop-sink,instsimplify,div-rem-pairs,tailcallelim,simplifycfg<bonus-inst-threshold=1;no-forward-switch-cond;switch-range-to-icmp;no-switch-to-lookup;keep-loops;no-hoist-common-insts;no-sink-common-insts>),globaldce,constmerge,cg-profile,rel-lookup-table-converter,function(annotation-remarks),verify";
-        let passes = if cfg!(feature = "inkwell-221") {
+        let passes = if cfg!(not(any(
+            feature = "inkwell-150",
+            feature = "inkwell-160",
+            feature = "inkwell-170"
+        ))) {
             passes_base.replace("instcombine", "instcombine<no-verify-fixpoint>")
         } else {
             passes_base.to_string()
@@ -221,6 +228,19 @@ impl LlvmModule {
         for f in self.codegen_mut().module.get_functions() {
             if f.get_name().to_str().unwrap().starts_with("preprocess_") {
                 unsafe { f.delete() };
+            }
+        }
+
+        // Enzyme tags its reloads of non-constant globals with !invariant.group. GVN (LLVM 21)
+        // follows these across functions and produces invalid IR, so strip them.
+        let invariant_group = self.codegen().context.get_kind_id("invariant.group");
+        for f in self.codegen().module().get_functions() {
+            for bb in f.get_basic_blocks() {
+                for inst in bb.get_instructions() {
+                    unsafe {
+                        LLVMSetMetadata(inst.as_value_ref(), invariant_group, std::ptr::null_mut())
+                    };
+                }
             }
         }
 
@@ -1071,6 +1091,7 @@ pub struct CodeGen<'ctx> {
     layout: DataLayout,
     globals: Globals<'ctx>,
     threaded: bool,
+    stages: GroupStages,
 }
 
 unsafe extern "C" fn fwd_handler(
@@ -1096,15 +1117,12 @@ unsafe extern "C" fn rev_handler(
     let name_c_str = CString::new("barrier_grad").unwrap();
     let barrier_func = LLVMGetNamedFunction(module, name_c_str.as_ptr());
     let barrier_func_type = LLVMGlobalGetValueType(barrier_func);
-    let barrier_num = LLVMGetArgOperand(call_instruction, 0);
-    let total_barriers = LLVMGetArgOperand(call_instruction, 1);
-    let thread_count = LLVMGetArgOperand(call_instruction, 2);
-    let barrier_num = EnzymeGradientUtilsNewFromOriginal(gutils as *mut GradientUtils, barrier_num);
-    let total_barriers =
-        EnzymeGradientUtilsNewFromOriginal(gutils as *mut GradientUtils, total_barriers);
-    let thread_count =
-        EnzymeGradientUtilsNewFromOriginal(gutils as *mut GradientUtils, thread_count);
-    let mut args = [barrier_num, total_barriers, thread_count];
+    // Enzyme deletes intermediate values that it does not need in the reverse pass, so the arguments
+    // of a barrier must be constants or parameters of the calling function
+    let mut args = [0, 1, 2, 3].map(|i| {
+        let arg = LLVMGetArgOperand(call_instruction, i);
+        EnzymeGradientUtilsNewFromOriginal(gutils as *mut GradientUtils, arg)
+    });
     let name_c_str = CString::new("").unwrap();
     LLVMBuildCall2(
         builder,
@@ -1190,6 +1208,7 @@ impl<'ctx> CodeGen<'ctx> {
             int_ptr_type,
             globals,
             threaded,
+            stages: TensorGroup::stages_for_codegen(model, threaded),
             ptr_size_bits,
             real_size_bits,
             int_size_bits,
@@ -1369,16 +1388,14 @@ impl<'ctx> CodeGen<'ctx> {
         self.insert_constants(model);
 
         if constants_use_jit {
-            let mut nbarriers = 0;
-            let total_barriers = (model.constant_defns().len()) as u64;
-            let total_barriers_val = self.int_type.const_int(total_barriers, false);
-            #[allow(clippy::explicit_counter_loop)]
-            for a in model.constant_defns() {
-                self.jit_compile_tensor(a, Some(*self.get_var(a)), code)?;
-                let barrier_num = self.int_type.const_int(nbarriers + 1, false);
-                self.jit_compile_call_barrier(barrier_num, total_barriers_val);
-                nbarriers += 1;
-            }
+            let total_barriers = self.n_stages(TensorGroup::Constant);
+            self.jit_compile_group(
+                model,
+                TensorGroup::Constant,
+                self.int_type.const_zero(),
+                self.int_type.const_int(total_barriers, false),
+                code,
+            )?;
         }
 
         self.builder.build_return(None)?;
@@ -1421,8 +1438,14 @@ impl<'ctx> CodeGen<'ctx> {
         self.clear();
         let function = self.add_function(
             "barrier",
-            &["barrier_num", "total_barriers", "thread_count"],
             &[
+                "barrier_start",
+                "barrier_index",
+                "total_barriers",
+                "thread_count",
+            ],
+            &[
+                self.int_type.into(),
                 self.int_type.into(),
                 self.int_type.into(),
                 self.int_type.into(),
@@ -1436,13 +1459,15 @@ impl<'ctx> CodeGen<'ctx> {
 
         let _entry_block = self.start_function(function, None);
         let increment_block = self.context.append_basic_block(function, "increment");
-        let wait_loop_block = self.context.append_basic_block(function, "wait_loop");
         let barrier_done_block = self.context.append_basic_block(function, "barrier_done");
 
-        let thread_counter = self.globals.thread_counter.unwrap().as_pointer_value();
-        let barrier_num = function.get_nth_param(0).unwrap().into_int_value();
-        let total_barriers = function.get_nth_param(1).unwrap().into_int_value();
-        let thread_count = function.get_nth_param(2).unwrap().into_int_value();
+        let barrier_start = function.get_nth_param(0).unwrap().into_int_value();
+        let barrier_index = function.get_nth_param(1).unwrap().into_int_value();
+        let total_barriers = function.get_nth_param(2).unwrap().into_int_value();
+        let thread_count = function.get_nth_param(3).unwrap().into_int_value();
+        let barrier_num =
+            self.builder
+                .build_int_add(barrier_start, barrier_index, "barrier_num")?;
 
         let nbarrier_equals_total_barriers = self
             .builder
@@ -1466,64 +1491,21 @@ impl<'ctx> CodeGen<'ctx> {
             .build_int_mul(barrier_num, thread_count, "barrier_num_times_thread_count")
             .unwrap();
 
-        // Atomically increment the barrier counter
-        let i32_type = self.context.i32_type();
-        let one = i32_type.const_int(1, false);
-        self.builder.build_atomicrmw(
-            AtomicRMWBinOp::Add,
-            thread_counter,
-            one,
-            AtomicOrdering::Monotonic,
-        )?;
-
-        // wait_loop:
-        self.builder.build_unconditional_branch(wait_loop_block)?;
-        self.builder.position_at_end(wait_loop_block);
-
-        let current_value = self
-            .builder
-            .build_load(i32_type, thread_counter, "current_value")?
-            .into_int_value();
-
-        current_value
-            .as_instruction_value()
-            .unwrap()
-            .set_atomic_ordering(AtomicOrdering::Monotonic)
-            .map_err(|e| anyhow!("Error setting atomic ordering: {:?}", e))?;
-
-        let all_threads_done = self.builder.build_int_compare(
-            IntPredicate::UGE,
-            current_value,
-            barrier_num_times_thread_count,
-            "all_threads_done",
-        )?;
-
-        self.builder.build_conditional_branch(
-            all_threads_done,
-            barrier_done_block,
-            wait_loop_block,
-        )?;
-        self.builder.position_at_end(barrier_done_block);
-
-        self.builder.build_return(None)?;
-
-        if function.verify(true) {
-            Ok(function)
-        } else {
-            function.print_to_stderr();
-            unsafe {
-                function.delete();
-            }
-            Err(anyhow!("Invalid generated function."))
-        }
+        self.jit_barrier_wait(function, barrier_num_times_thread_count, barrier_done_block)
     }
 
     fn compile_barrier_grad(&mut self) -> Result<FunctionValue<'ctx>> {
         self.clear();
         let function = self.add_function(
             "barrier_grad",
-            &["barrier_num", "total_barriers", "thread_count"],
             &[
+                "barrier_start",
+                "barrier_index",
+                "total_barriers",
+                "thread_count",
+            ],
+            &[
+                self.int_type.into(),
                 self.int_type.into(),
                 self.int_type.into(),
                 self.int_type.into(),
@@ -1533,13 +1515,15 @@ impl<'ctx> CodeGen<'ctx> {
         );
 
         let _entry_block = self.start_function(function, None);
-        let wait_loop_block = self.context.append_basic_block(function, "wait_loop");
         let barrier_done_block = self.context.append_basic_block(function, "barrier_done");
 
-        let thread_counter = self.globals.thread_counter.unwrap().as_pointer_value();
-        let barrier_num = function.get_nth_param(0).unwrap().into_int_value();
-        let total_barriers = function.get_nth_param(1).unwrap().into_int_value();
-        let thread_count = function.get_nth_param(2).unwrap().into_int_value();
+        let barrier_start = function.get_nth_param(0).unwrap().into_int_value();
+        let barrier_index = function.get_nth_param(1).unwrap().into_int_value();
+        let total_barriers = function.get_nth_param(2).unwrap().into_int_value();
+        let thread_count = function.get_nth_param(3).unwrap().into_int_value();
+        let barrier_num =
+            self.builder
+                .build_int_add(barrier_start, barrier_index, "barrier_num")?;
 
         let twice_total_barriers = self
             .builder
@@ -1566,14 +1550,33 @@ impl<'ctx> CodeGen<'ctx> {
             )
             .unwrap();
 
+        self.jit_barrier_wait(
+            function,
+            twice_total_barriers_minus_barrier_num_times_thread_count,
+            barrier_done_block,
+        )
+    }
+
+    /// The end of the barrier functions: adds 1 to the thread counter, then waits until the counter
+    /// is `count` or larger.
+    fn jit_barrier_wait(
+        &mut self,
+        function: FunctionValue<'ctx>,
+        count: IntValue<'ctx>,
+        barrier_done_block: BasicBlock<'ctx>,
+    ) -> Result<FunctionValue<'ctx>> {
+        let thread_counter = self.globals.thread_counter.unwrap().as_pointer_value();
+        let wait_loop_block = self.context.append_basic_block(function, "wait_loop");
+
         // Atomically increment the barrier counter
+        // release: the other threads can read the data that this thread wrote before the barrier
         let i32_type = self.context.i32_type();
         let one = i32_type.const_int(1, false);
         self.builder.build_atomicrmw(
             AtomicRMWBinOp::Add,
             thread_counter,
             one,
-            AtomicOrdering::Monotonic,
+            AtomicOrdering::AcquireRelease,
         )?;
 
         // wait_loop:
@@ -1587,13 +1590,13 @@ impl<'ctx> CodeGen<'ctx> {
         current_value
             .as_instruction_value()
             .unwrap()
-            .set_atomic_ordering(AtomicOrdering::Monotonic)
+            .set_atomic_ordering(AtomicOrdering::Acquire)
             .map_err(|e| anyhow!("Error setting atomic ordering: {:?}", e))?;
 
         let all_threads_done = self.builder.build_int_compare(
             IntPredicate::UGE,
             current_value,
-            twice_total_barriers_minus_barrier_num_times_thread_count,
+            count,
             "all_threads_done",
         )?;
 
@@ -1617,9 +1620,12 @@ impl<'ctx> CodeGen<'ctx> {
         }
     }
 
+    /// Waits for all threads at barrier number `barrier_start + barrier_index`. The first barrier
+    /// of a function has number 1, and the last has number `total_barriers`.
     fn jit_compile_call_barrier(
         &mut self,
-        barrier_num: IntValue<'ctx>,
+        barrier_start: IntValue<'ctx>,
+        barrier_index: u64,
         total_barriers: IntValue<'ctx>,
     ) {
         if !self.threaded {
@@ -1631,12 +1637,14 @@ impl<'ctx> CodeGen<'ctx> {
             .build_load(self.int_type, *thread_dim, "thread_dim")
             .unwrap()
             .into_int_value();
+        let barrier_index = self.int_type.const_int(barrier_index, false);
         let barrier = self.get_function("barrier").unwrap();
         self.builder
             .build_call(
                 barrier,
                 &[
-                    BasicMetadataValueEnum::IntValue(barrier_num),
+                    BasicMetadataValueEnum::IntValue(barrier_start),
+                    BasicMetadataValueEnum::IntValue(barrier_index),
                     BasicMetadataValueEnum::IntValue(total_barriers),
                     BasicMetadataValueEnum::IntValue(thread_dim),
                 ],
@@ -1645,45 +1653,129 @@ impl<'ctx> CodeGen<'ctx> {
             .unwrap();
     }
 
-    fn jit_threading_limits(
+    /// The number of stages of a group, this is also its number of barriers
+    fn n_stages(&self, group: TensorGroup) -> u64 {
+        self.stages[&group].len() as u64
+    }
+
+    /// Compiles the tensors of a group, with a barrier after each stage. In one stage, a tensor
+    /// reads only elements that the same thread wrote, because the stages are from
+    /// [crate::discretise::TensorDepGraph::merged_stages]. `barrier_start` is the number of barriers
+    /// before this group.
+    fn jit_compile_group(
         &mut self,
-        size: IntValue<'ctx>,
+        model: &DiscreteModel,
+        group: TensorGroup,
+        barrier_start: IntValue<'ctx>,
+        total_barriers: IntValue<'ctx>,
+        code: Option<&str>,
+    ) -> Result<()> {
+        let tensors = group.defns(model);
+        for (barrier_index, stage) in (1..).zip(self.stages[&group].clone()) {
+            for index in stage {
+                let tensor = &tensors[index];
+                self.jit_compile_tensor(tensor, Some(*self.get_var(tensor)), code)?;
+            }
+            self.jit_compile_call_barrier(barrier_start, barrier_index, total_barriers);
+        }
+        Ok(())
+    }
+
+    /// Compiles a function body that calculates the tensor `result` into `res_ptr`, and before it
+    /// the groups that it needs: first the tensors of `groups`, then a call of each function of
+    /// `dep_fns`. There is a barrier after each stage, and after `result`.
+    fn jit_compile_result(
+        &mut self,
+        model: &DiscreteModel,
+        groups: &[TensorGroup],
+        dep_fns: &[(TensorGroup, FunctionValue<'ctx>)],
+        result: &Tensor,
+        res_ptr: PointerValue<'ctx>,
+        code: Option<&str>,
+    ) -> Result<()> {
+        let all_groups = groups.iter().chain(dep_fns.iter().map(|(group, _)| group));
+        let total_barriers = all_groups.map(|&group| self.n_stages(group)).sum::<u64>() + 1;
+        // the arguments of a barrier must be constants, or parameters of the function: the gradient
+        // functions of Enzyme do not keep calculated values
+        let total_barriers = self.int_type.const_int(total_barriers, false);
+        let mut nbarriers = 0;
+        for &group in groups {
+            let barrier_start = self.int_type.const_int(nbarriers, false);
+            self.jit_compile_group(model, group, barrier_start, total_barriers, code)?;
+            nbarriers += self.n_stages(group);
+        }
+        for &(group, dep_fn) in dep_fns {
+            // a group without tensors has no stages
+            if self.n_stages(group) > 0 {
+                let barrier_start = self.int_type.const_int(nbarriers, false);
+                self.build_dep_call(dep_fn, barrier_start, total_barriers)?;
+                nbarriers += self.n_stages(group);
+            }
+        }
+        self.jit_compile_tensor(result, Some(res_ptr), code)?;
+        let barrier_start = self.int_type.const_int(nbarriers, false);
+        self.jit_compile_call_barrier(barrier_start, 1, total_barriers);
+        Ok(())
+    }
+
+    /// The first and the last (exclusive) iteration of the outer loop for this thread. The next
+    /// code is in a block that runs only if this range is not empty, until
+    /// [Self::jit_end_threading], which also needs the two blocks that this function returns.
+    fn jit_thread_limits(
+        &mut self,
+        partition: ThreadPartition,
     ) -> Result<(
         IntValue<'ctx>,
         IntValue<'ctx>,
         BasicBlock<'ctx>,
         BasicBlock<'ctx>,
     )> {
-        let one = self.int_type.const_int(1, false);
-        let thread_id = self.get_param("thread_id");
+        let size = self.partition_size(partition);
         let thread_id = self
-            .builder
-            .build_load(self.int_type, *thread_id, "thread_id")
-            .unwrap()
+            .build_load(self.int_type, *self.get_param("thread_id"), "thread_id")?
             .into_int_value();
-        let thread_dim = self.get_param("thread_dim");
-        let thread_dim = self
-            .builder
-            .build_load(self.int_type, *thread_dim, "thread_dim")
-            .unwrap()
-            .into_int_value();
+        let (start, end) = match partition {
+            ThreadPartition::FirstThread { .. } => {
+                let zero = self.int_type.const_zero();
+                let is_first_thread = self.builder.build_int_compare(
+                    IntPredicate::EQ,
+                    thread_id,
+                    zero,
+                    "is_first_thread",
+                )?;
+                let end = self
+                    .builder
+                    .build_select(is_first_thread, size, zero, "end")?
+                    .into_int_value();
+                (zero, end)
+            }
+            ThreadPartition::Split { .. } => {
+                let one = self.int_type.const_int(1, false);
+                let thread_dim = self
+                    .build_load(self.int_type, *self.get_param("thread_dim"), "thread_dim")?
+                    .into_int_value();
 
-        // start index is i * size / thread_dim
-        let i_times_size = self
-            .builder
-            .build_int_mul(thread_id, size, "i_times_size")?;
-        let start = self
-            .builder
-            .build_int_unsigned_div(i_times_size, thread_dim, "start")?;
+                // start index is i * size / thread_dim
+                let i_times_size = self
+                    .builder
+                    .build_int_mul(thread_id, size, "i_times_size")?;
+                let start =
+                    self.builder
+                        .build_int_unsigned_div(i_times_size, thread_dim, "start")?;
 
-        // the ending index for thread i is (i+1) * size / thread_dim
-        let i_plus_one = self.builder.build_int_add(thread_id, one, "i_plus_one")?;
-        let i_plus_one_times_size =
-            self.builder
-                .build_int_mul(i_plus_one, size, "i_plus_one_times_size")?;
-        let end = self
-            .builder
-            .build_int_unsigned_div(i_plus_one_times_size, thread_dim, "end")?;
+                // the ending index for thread i is (i+1) * size / thread_dim
+                let i_plus_one = self.builder.build_int_add(thread_id, one, "i_plus_one")?;
+                let i_plus_one_times_size =
+                    self.builder
+                        .build_int_mul(i_plus_one, size, "i_plus_one_times_size")?;
+                let end = self.builder.build_int_unsigned_div(
+                    i_plus_one_times_size,
+                    thread_dim,
+                    "end",
+                )?;
+                (start, end)
+            }
+        };
 
         let test_done = self.builder.get_insert_block().unwrap();
         let next_block = self
@@ -1692,6 +1784,12 @@ impl<'ctx> CodeGen<'ctx> {
         self.builder.position_at_end(next_block);
 
         Ok((start, end, test_done, next_block))
+    }
+
+    /// The number of iterations of the outer loop as a constant
+    fn partition_size(&self, partition: ThreadPartition) -> IntValue<'ctx> {
+        self.int_type
+            .const_int(partition.n().try_into().unwrap(), false)
     }
 
     fn jit_end_threading(
@@ -2371,43 +2469,18 @@ impl<'ctx> CodeGen<'ctx> {
         let elmt = a.elmts().first().unwrap();
 
         // if threaded then only the first thread will evaluate the scalar
-        let curr_block = self.builder.get_insert_block().unwrap();
-        let mut next_block_opt = None;
-        if self.threaded {
-            let next_block = self.context.append_basic_block(self.fn_value(), "next");
-            self.builder.position_at_end(next_block);
-            next_block_opt = Some(next_block);
-        }
+        let limits = if self.threaded {
+            Some(self.jit_thread_limits(elmt.thread_partition())?)
+        } else {
+            None
+        };
 
         let zero = self.int_type.const_zero();
         let float_value = self.jit_compile_expr(name, elmt.expr(), &[], elmt, zero)?;
         self.builder.build_store(res_ptr, float_value)?;
 
-        // complete the threading block
-        if self.threaded {
-            let exit_block = self.context.append_basic_block(self.fn_value(), "exit");
-            self.builder.build_unconditional_branch(exit_block)?;
-            self.builder.position_at_end(curr_block);
-
-            let thread_id = self.get_param("thread_id");
-            let thread_id = self
-                .builder
-                .build_load(self.int_type, *thread_id, "thread_id")
-                .unwrap()
-                .into_int_value();
-            let is_first_thread = self.builder.build_int_compare(
-                IntPredicate::EQ,
-                thread_id,
-                self.int_type.const_zero(),
-                "is_first_thread",
-            )?;
-            self.builder.build_conditional_branch(
-                is_first_thread,
-                next_block_opt.unwrap(),
-                exit_block,
-            )?;
-
-            self.builder.position_at_end(exit_block);
+        if let Some((start, end, test_done, next)) = limits {
+            self.jit_end_threading(start, end, test_done, next)?;
         }
 
         Ok(res_ptr)
@@ -2570,9 +2643,9 @@ impl<'ctx> CodeGen<'ctx> {
             };
 
         // we will thread the output loop, except if we are contracting to a scalar
+        let partition = elmt.thread_partition();
         let (thread_start, thread_end, test_done, next) = if self.threaded {
-            let (start, end, test_done, next) =
-                self.jit_threading_limits(*expr_shape.get(0).unwrap_or(&one))?;
+            let (start, end, test_done, next) = self.jit_thread_limits(partition)?;
             preblock = next;
             (Some(start), Some(end), Some(test_done), Some(next))
         } else {
@@ -2690,8 +2763,8 @@ impl<'ctx> CodeGen<'ctx> {
                 }
             }
 
-            let end_index = if i == 0 && self.threaded {
-                thread_end.unwrap()
+            let end_index = if i == 0 {
+                thread_end.unwrap_or(self.partition_size(partition))
             } else {
                 expr_shape[i]
             };
@@ -2738,10 +2811,10 @@ impl<'ctx> CodeGen<'ctx> {
             .unwrap();
         let translation_index = translation_index + translation.get_from_index_in_data_layout();
 
-        let final_contract_index =
-            int_type.const_int(elmt.layout().nnz().try_into().unwrap(), false);
+        let partition = elmt.thread_partition();
+        let final_contract_index = self.partition_size(partition);
         let (thread_start, thread_end, test_done, next) = if self.threaded {
-            let (start, end, test_done, next) = self.jit_threading_limits(final_contract_index)?;
+            let (start, end, test_done, next) = self.jit_thread_limits(partition)?;
             (Some(start), Some(end), Some(test_done), Some(next))
         } else {
             (None, None, None, None)
@@ -2934,10 +3007,11 @@ impl<'ctx> CodeGen<'ctx> {
         let int_type = self.int_type;
 
         let start_index = int_type.const_int(0, false);
-        let end_index = int_type.const_int(elmt.expr_layout().nnz().try_into().unwrap(), false);
+        let partition = elmt.thread_partition();
+        let end_index = self.partition_size(partition);
 
         let (thread_start, thread_end, test_done, next) = if self.threaded {
-            let (start, end, test_done, next) = self.jit_threading_limits(end_index)?;
+            let (start, end, test_done, next) = self.jit_thread_limits(partition)?;
             (Some(start), Some(end), Some(test_done), Some(next))
         } else {
             (None, None, None, None)
@@ -3003,10 +3077,11 @@ impl<'ctx> CodeGen<'ctx> {
         let int_type = self.int_type;
 
         let start_index = int_type.const_int(0, false);
-        let end_index = int_type.const_int(elmt.expr_layout().nnz().try_into().unwrap(), false);
+        let partition = elmt.thread_partition();
+        let end_index = self.partition_size(partition);
 
         let (thread_start, thread_end, test_done, next) = if self.threaded {
-            let (start, end, test_done, next) = self.jit_threading_limits(end_index)?;
+            let (start, end, test_done, next) = self.jit_thread_limits(partition)?;
             (Some(start), Some(end), Some(test_done), Some(next))
         } else {
             (None, None, None, None)
@@ -3694,9 +3769,8 @@ impl<'ctx> CodeGen<'ctx> {
     fn build_dep_call(
         &mut self,
         dep_fn: FunctionValue<'ctx>,
-        call_name: &str,
-        barrier_start: u64,
-        total_barriers: u64,
+        barrier_start: IntValue<'ctx>,
+        total_barriers: IntValue<'ctx>,
     ) -> Result<()> {
         let t = self
             .build_load(self.real_type, *self.get_param("t"), "t")?
@@ -3709,8 +3783,6 @@ impl<'ctx> CodeGen<'ctx> {
         let thread_dim = self
             .build_load(self.int_type, *self.get_param("thread_dim"), "thread_dim")?
             .into_int_value();
-        let barrier_start = self.int_type.const_int(barrier_start, false);
-        let total_barriers = self.int_type.const_int(total_barriers, false);
         self.builder.build_call(
             dep_fn,
             &[
@@ -3722,7 +3794,7 @@ impl<'ctx> CodeGen<'ctx> {
                 barrier_start.into(),
                 total_barriers.into(),
             ],
-            call_name,
+            "dep_call",
         )?;
         Ok(())
     }
@@ -3735,7 +3807,7 @@ impl<'ctx> CodeGen<'ctx> {
         if let Some(function) = self.module.get_function("calc_time_dep") {
             return Ok(function);
         }
-        self.compile_dep_defns(model, "calc_time_dep", model.time_dep_defns(), code)
+        self.compile_dep_defns(model, "calc_time_dep", TensorGroup::TimeDep, code)
     }
 
     fn ensure_state_dep_fn<'m>(
@@ -3746,7 +3818,7 @@ impl<'ctx> CodeGen<'ctx> {
         if let Some(function) = self.module.get_function("calc_state_dep") {
             return Ok(function);
         }
-        self.compile_dep_defns(model, "calc_state_dep", model.state_dep_defns(), code)
+        self.compile_dep_defns(model, "calc_state_dep", TensorGroup::StateDep, code)
     }
 
     fn ensure_state_dep_post_f_fn<'m>(
@@ -3760,7 +3832,7 @@ impl<'ctx> CodeGen<'ctx> {
         self.compile_dep_defns(
             model,
             "calc_state_dep_post_f",
-            model.state_dep_post_f_defns(),
+            TensorGroup::StateDepPostF,
             code,
         )
     }
@@ -3826,20 +3898,15 @@ impl<'ctx> CodeGen<'ctx> {
         self.insert_data(model);
         self.insert_indices();
 
-        let mut nbarriers = 0;
-        let total_barriers = (model.input_dep_defns().len() + 1) as u64;
-        let total_barriers_val = self.int_type.const_int(total_barriers, false);
-        #[allow(clippy::explicit_counter_loop)]
-        for a in model.input_dep_defns() {
-            self.jit_compile_tensor(a, Some(*self.get_var(a)), code)?;
-            let barrier_num = self.int_type.const_int(nbarriers + 1, false);
-            self.jit_compile_call_barrier(barrier_num, total_barriers_val);
-            nbarriers += 1;
-        }
-
-        self.jit_compile_tensor(model.state(), Some(*self.get_param("u0")), code)?;
-        let barrier_num = self.int_type.const_int(nbarriers + 1, false);
-        self.jit_compile_call_barrier(barrier_num, total_barriers_val);
+        let u0 = *self.get_param("u0");
+        self.jit_compile_result(
+            model,
+            &[TensorGroup::InputDep],
+            &[],
+            model.state(),
+            u0,
+            code,
+        )?;
 
         self.builder.build_return(None)?;
 
@@ -3910,44 +3977,18 @@ impl<'ctx> CodeGen<'ctx> {
         //self.compile_print_value("thread_id", PrintValue::Int(thread_id.into_int_value()))?;
         //self.compile_print_value("thread_dim", PrintValue::Int(thread_dim.into_int_value()))?;
         if let Some(out) = model.out() {
-            let mut nbarriers = 0;
-            let mut total_barriers = (model.time_dep_defns().len()
-                + model.state_dep_defns().len()
-                + model.state_dep_post_f_defns().len()
-                + 1) as u64;
-            if include_constants {
-                total_barriers += model.input_dep_defns().len() as u64;
-            }
-            let total_barriers_val = self.int_type.const_int(total_barriers, false);
-            if include_constants {
-                // calculate time independant definitions
-                for tensor in model.input_dep_defns() {
-                    self.jit_compile_tensor(tensor, Some(*self.get_var(tensor)), code)?;
-                    let barrier_num = self.int_type.const_int(nbarriers + 1, false);
-                    self.jit_compile_call_barrier(barrier_num, total_barriers_val);
-                    nbarriers += 1;
-                }
-            }
-
-            // calculate time dependant definitions
-            if !model.time_dep_defns().is_empty() {
-                self.build_dep_call(time_dep_fn, "time_dep", nbarriers, total_barriers)?;
-                nbarriers += model.time_dep_defns().len() as u64;
-            }
-
-            // calculate state dependant definitions
-            if !model.state_dep_defns().is_empty() {
-                self.build_dep_call(state_dep_fn, "state_dep", nbarriers, total_barriers)?;
-                nbarriers += model.state_dep_defns().len() as u64;
-            }
-            if !model.state_dep_post_f_defns().is_empty() {
-                self.build_dep_call(state_dep_post_f_fn, "state_dep", nbarriers, total_barriers)?;
-                nbarriers += model.state_dep_post_f_defns().len() as u64;
-            }
-
-            self.jit_compile_tensor(out, Some(*self.get_var(model.out().unwrap())), code)?;
-            let barrier_num = self.int_type.const_int(nbarriers + 1, false);
-            self.jit_compile_call_barrier(barrier_num, total_barriers_val);
+            let groups: &[TensorGroup] = if include_constants {
+                &[TensorGroup::InputDep]
+            } else {
+                &[]
+            };
+            let dep_fns = [
+                (TensorGroup::TimeDep, time_dep_fn),
+                (TensorGroup::StateDep, state_dep_fn),
+                (TensorGroup::StateDepPostF, state_dep_post_f_fn),
+            ];
+            let res_ptr = *self.get_var(out);
+            self.jit_compile_result(model, groups, &dep_fns, out, res_ptr, code)?;
         }
         self.builder.build_return(None)?;
 
@@ -3966,7 +4007,7 @@ impl<'ctx> CodeGen<'ctx> {
         &mut self,
         model: &'m DiscreteModel,
         fn_name: &str,
-        tensors: &[Tensor<'m>],
+        group: TensorGroup,
         code: Option<&str>,
     ) -> Result<FunctionValue<'ctx>> {
         self.clear();
@@ -4028,19 +4069,8 @@ impl<'ctx> CodeGen<'ctx> {
                 "total_barriers",
             )?
             .into_int_value();
-        let one = self.int_type.const_int(1, false);
 
-        for (index, tensor) in tensors.iter().enumerate() {
-            self.jit_compile_tensor(tensor, Some(*self.get_var(tensor)), code)?;
-            let index = self.int_type.const_int(index as u64, false);
-            let barrier_num_base =
-                self.builder
-                    .build_int_add(barrier_start, index, "barrier_num_base")?;
-            let barrier_num = self
-                .builder
-                .build_int_add(barrier_num_base, one, "barrier_num")?;
-            self.jit_compile_call_barrier(barrier_num, total_barriers);
-        }
+        self.jit_compile_group(model, group, barrier_start, total_barriers, code)?;
 
         self.builder.build_return(None)?;
 
@@ -4106,44 +4136,18 @@ impl<'ctx> CodeGen<'ctx> {
         self.insert_indices();
 
         if let Some(stop) = model.stop() {
-            // calculate time dependant definitions
-            let mut nbarriers = 0;
-            let mut total_barriers = (model.time_dep_defns().len()
-                + model.state_dep_defns().len()
-                + model.state_dep_post_f_defns().len()
-                + 1) as u64;
-            if include_constants {
-                total_barriers += model.input_dep_defns().len() as u64;
-            }
-            let total_barriers_val = self.int_type.const_int(total_barriers, false);
-            if include_constants {
-                // calculate time independent definitions
-                for tensor in model.input_dep_defns() {
-                    self.jit_compile_tensor(tensor, Some(*self.get_var(tensor)), code)?;
-                    let barrier_num = self.int_type.const_int(nbarriers + 1, false);
-                    self.jit_compile_call_barrier(barrier_num, total_barriers_val);
-                    nbarriers += 1;
-                }
-            }
-            if !model.time_dep_defns().is_empty() {
-                self.build_dep_call(time_dep_fn, "time_dep", nbarriers, total_barriers)?;
-                nbarriers += model.time_dep_defns().len() as u64;
-            }
-
-            // calculate state dependant definitions
-            if !model.state_dep_defns().is_empty() {
-                self.build_dep_call(state_dep_fn, "state_dep", nbarriers, total_barriers)?;
-                nbarriers += model.state_dep_defns().len() as u64;
-            }
-            if !model.state_dep_post_f_defns().is_empty() {
-                self.build_dep_call(state_dep_post_f_fn, "state_dep", nbarriers, total_barriers)?;
-                nbarriers += model.state_dep_post_f_defns().len() as u64;
-            }
-
-            let res_ptr = self.get_param("root");
-            self.jit_compile_tensor(stop, Some(*res_ptr), code)?;
-            let barrier_num = self.int_type.const_int(nbarriers + 1, false);
-            self.jit_compile_call_barrier(barrier_num, total_barriers_val);
+            let groups: &[TensorGroup] = if include_constants {
+                &[TensorGroup::InputDep]
+            } else {
+                &[]
+            };
+            let dep_fns = [
+                (TensorGroup::TimeDep, time_dep_fn),
+                (TensorGroup::StateDep, state_dep_fn),
+                (TensorGroup::StateDepPostF, state_dep_post_f_fn),
+            ];
+            let res_ptr = *self.get_param("root");
+            self.jit_compile_result(model, groups, &dep_fns, stop, res_ptr, code)?;
         }
         self.builder.build_return(None)?;
 
@@ -4208,42 +4212,18 @@ impl<'ctx> CodeGen<'ctx> {
         self.insert_indices();
 
         if let Some(reset) = model.reset() {
-            let mut nbarriers = 0;
-            let mut total_barriers = (model.time_dep_defns().len()
-                + model.state_dep_defns().len()
-                + model.state_dep_post_f_defns().len()
-                + 1) as u64;
-            if include_constants {
-                total_barriers += model.input_dep_defns().len() as u64;
-            }
-            let total_barriers_val = self.int_type.const_int(total_barriers, false);
-            if include_constants {
-                // calculate time independent definitions
-                for tensor in model.input_dep_defns() {
-                    self.jit_compile_tensor(tensor, Some(*self.get_var(tensor)), code)?;
-                    let barrier_num = self.int_type.const_int(nbarriers + 1, false);
-                    self.jit_compile_call_barrier(barrier_num, total_barriers_val);
-                    nbarriers += 1;
-                }
-            }
-            if !model.time_dep_defns().is_empty() {
-                self.build_dep_call(time_dep_fn, "time_dep", nbarriers, total_barriers)?;
-                nbarriers += model.time_dep_defns().len() as u64;
-            }
-
-            if !model.state_dep_defns().is_empty() {
-                self.build_dep_call(state_dep_fn, "state_dep", nbarriers, total_barriers)?;
-                nbarriers += model.state_dep_defns().len() as u64;
-            }
-            if !model.state_dep_post_f_defns().is_empty() {
-                self.build_dep_call(state_dep_post_f_fn, "state_dep", nbarriers, total_barriers)?;
-                nbarriers += model.state_dep_post_f_defns().len() as u64;
-            }
-
-            let res_ptr = self.get_param("reset");
-            self.jit_compile_tensor(reset, Some(*res_ptr), code)?;
-            let barrier_num = self.int_type.const_int(nbarriers + 1, false);
-            self.jit_compile_call_barrier(barrier_num, total_barriers_val);
+            let groups: &[TensorGroup] = if include_constants {
+                &[TensorGroup::InputDep]
+            } else {
+                &[]
+            };
+            let dep_fns = [
+                (TensorGroup::TimeDep, time_dep_fn),
+                (TensorGroup::StateDep, state_dep_fn),
+                (TensorGroup::StateDepPostF, state_dep_post_f_fn),
+            ];
+            let res_ptr = *self.get_param("reset");
+            self.jit_compile_result(model, groups, &dep_fns, reset, res_ptr, code)?;
         }
         self.builder.build_return(None)?;
 
@@ -4303,38 +4283,17 @@ impl<'ctx> CodeGen<'ctx> {
         self.insert_data(model);
         self.insert_indices();
 
-        let mut nbarriers = 0;
-        let mut total_barriers =
-            (model.time_dep_defns().len() + model.state_dep_defns().len() + 1) as u64;
-        if include_constants {
-            total_barriers += model.input_dep_defns().len() as u64;
-            // calculate constant definitions
-            for tensor in model.input_dep_defns() {
-                self.jit_compile_tensor(tensor, Some(*self.get_var(tensor)), code)?;
-                let barrier_num = self.int_type.const_int(nbarriers + 1, false);
-                let total_barriers_val = self.int_type.const_int(total_barriers, false);
-                self.jit_compile_call_barrier(barrier_num, total_barriers_val);
-                nbarriers += 1;
-            }
-        }
-
-        // calculate time dependant definitions
-        if !model.time_dep_defns().is_empty() {
-            self.build_dep_call(time_dep_fn, "time_dep", nbarriers, total_barriers)?;
-            nbarriers += model.time_dep_defns().len() as u64;
-        }
-
-        if !model.state_dep_defns().is_empty() {
-            self.build_dep_call(state_dep_fn, "state_dep", nbarriers, total_barriers)?;
-            nbarriers += model.state_dep_defns().len() as u64;
-        }
-
-        // F
-        let res_ptr = self.get_param("rr");
-        self.jit_compile_tensor(model.rhs(), Some(*res_ptr), code)?;
-        let total_barriers_val = self.int_type.const_int(total_barriers, false);
-        let barrier_num = self.int_type.const_int(nbarriers + 1, false);
-        self.jit_compile_call_barrier(barrier_num, total_barriers_val);
+        let groups: &[TensorGroup] = if include_constants {
+            &[TensorGroup::InputDep]
+        } else {
+            &[]
+        };
+        let dep_fns = [
+            (TensorGroup::TimeDep, time_dep_fn),
+            (TensorGroup::StateDep, state_dep_fn),
+        ];
+        let res_ptr = *self.get_param("rr");
+        self.jit_compile_result(model, groups, &dep_fns, model.rhs(), res_ptr, code)?;
 
         self.builder.build_return(None)?;
 
@@ -4395,30 +4354,9 @@ impl<'ctx> CodeGen<'ctx> {
             self.insert_data(model);
             self.insert_indices();
 
-            // calculate time dependant definitions
-            let mut nbarriers = 0;
-            let total_barriers =
-                (model.time_dep_defns().len() + model.dstate_dep_defns().len() + 1) as u64;
-            let total_barriers_val = self.int_type.const_int(total_barriers, false);
-            for tensor in model.time_dep_defns() {
-                self.jit_compile_tensor(tensor, Some(*self.get_var(tensor)), code)?;
-                let barrier_num = self.int_type.const_int(nbarriers + 1, false);
-                self.jit_compile_call_barrier(barrier_num, total_barriers_val);
-                nbarriers += 1;
-            }
-
-            for a in model.dstate_dep_defns() {
-                self.jit_compile_tensor(a, Some(*self.get_var(a)), code)?;
-                let barrier_num = self.int_type.const_int(nbarriers + 1, false);
-                self.jit_compile_call_barrier(barrier_num, total_barriers_val);
-                nbarriers += 1;
-            }
-
-            // mass
-            let res_ptr = self.get_param("rr");
-            self.jit_compile_tensor(lhs, Some(*res_ptr), code)?;
-            let barrier_num = self.int_type.const_int(nbarriers + 1, false);
-            self.jit_compile_call_barrier(barrier_num, total_barriers_val);
+            let groups = [TensorGroup::TimeDep, TensorGroup::DStateDep];
+            let res_ptr = *self.get_param("rr");
+            self.jit_compile_result(model, &groups, &[], lhs, res_ptr, code)?;
         }
 
         self.builder.build_return(None)?;

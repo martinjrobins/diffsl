@@ -10,7 +10,9 @@ use std::sync::{Mutex, MutexGuard};
 use target_lexicon::{Endianness, PointerWidth, Triple};
 
 use crate::ast::{Ast, AstKind, StringSpan};
-use crate::discretise::{DiscreteModel, Tensor, TensorBlock};
+use crate::discretise::{
+    DiscreteModel, GroupStages, Tensor, TensorBlock, TensorGroup, ThreadPartition,
+};
 use crate::execution::compiler::CompilerOptions;
 use crate::execution::module::{
     CodegenModule, CodegenModuleCompile, CodegenModuleEmit, CodegenModuleJit,
@@ -46,19 +48,18 @@ pub struct CraneliftModule<M: Module> {
     real_ptr_type: types::Type,
     int_ptr_type: types::Type,
     threaded: bool,
+    stages: GroupStages,
 }
 
 pub type CraneliftJitModule = CraneliftModule<JITModule>;
 pub type CraneliftObjectModule = CraneliftModule<ObjectModule>;
 
 /// The tensors that the `calc_out`, `calc_stop` and `reset` functions and their gradients compute
-fn time_and_state_defns<'m>(model: &'m DiscreteModel<'_>) -> impl Iterator<Item = &'m Tensor<'m>> {
-    model
-        .time_dep_defns()
-        .iter()
-        .chain(model.state_dep_defns())
-        .chain(model.state_dep_post_f_defns())
-}
+const TIME_AND_STATE: [TensorGroup; 3] = [
+    TensorGroup::TimeDep,
+    TensorGroup::StateDep,
+    TensorGroup::StateDepPostF,
+];
 
 impl<M: Module> CraneliftModule<M> {
     fn declare_function(&mut self, name: &str) -> Result<FuncId> {
@@ -242,7 +243,7 @@ impl<M: Module> CraneliftModule<M> {
             let mut codegen = CraneliftCodeGen::new(self, model, arg_names, arg_types);
 
             if let Some(out) = model.out() {
-                codegen.jit_compile_tensors(time_and_state_defns(model), true)?;
+                codegen.jit_compile_tensors(model, &TIME_AND_STATE, true)?;
                 codegen.jit_compile_tensor(out, None, true)?;
             }
             codegen.builder.ins().return_(&[]);
@@ -279,7 +280,8 @@ impl<M: Module> CraneliftModule<M> {
             let mut codegen = CraneliftCodeGen::new(self, model, arg_names, arg_types);
 
             codegen.jit_compile_tensors(
-                model.time_dep_defns().iter().chain(model.state_dep_defns()),
+                model,
+                &[TensorGroup::TimeDep, TensorGroup::StateDep],
                 true,
             )?;
 
@@ -320,7 +322,7 @@ impl<M: Module> CraneliftModule<M> {
             let mut codegen = CraneliftCodeGen::new(self, model, arg_names, arg_types);
 
             if let Some(reset) = model.reset() {
-                codegen.jit_compile_tensors(time_and_state_defns(model), true)?;
+                codegen.jit_compile_tensors(model, &TIME_AND_STATE, true)?;
 
                 let dreset_ptr = *codegen.variables.get("dreset").unwrap();
                 codegen.jit_compile_tensor(reset, Some(dreset_ptr), true)?;
@@ -363,7 +365,7 @@ impl<M: Module> CraneliftModule<M> {
             let mut codegen = CraneliftCodeGen::new(self, model, arg_names, arg_types);
 
             if let Some(stop) = model.stop() {
-                codegen.jit_compile_tensors(time_and_state_defns(model), true)?;
+                codegen.jit_compile_tensors(model, &TIME_AND_STATE, true)?;
 
                 let droot_ptr = *codegen.variables.get("droot").unwrap();
                 codegen.jit_compile_tensor(stop, Some(droot_ptr), true)?;
@@ -424,7 +426,7 @@ impl<M: Module> CraneliftModule<M> {
             let mut codegen = CraneliftCodeGen::new(self, model, arg_names, arg_types);
 
             if constants_use_jit {
-                codegen.jit_compile_tensors(model.constant_defns(), false)?;
+                codegen.jit_compile_tensors(model, &[TensorGroup::Constant], false)?;
             }
             // Emit the return instruction.
             codegen.builder.ins().return_(&[]);
@@ -447,7 +449,7 @@ impl<M: Module> CraneliftModule<M> {
         {
             let mut codegen = CraneliftCodeGen::new(self, model, arg_names, arg_types);
 
-            codegen.jit_compile_tensors(model.input_dep_defns(), true)?;
+            codegen.jit_compile_tensors(model, &[TensorGroup::InputDep], true)?;
 
             codegen.jit_compile_tensor(
                 model.state(),
@@ -570,6 +572,7 @@ impl<M: Module> CraneliftModule<M> {
             int_ptr_type: ptr_type,
             layout,
             threaded,
+            stages: TensorGroup::stages_for_codegen(model, threaded),
             thread_counter,
         };
         if threaded {
@@ -620,7 +623,7 @@ impl<M: Module> CraneliftModule<M> {
         {
             let mut codegen = CraneliftCodeGen::new(self, model, arg_names, arg_types);
 
-            codegen.jit_compile_tensors(model.input_dep_defns(), false)?;
+            codegen.jit_compile_tensors(model, &[TensorGroup::InputDep], false)?;
 
             codegen.jit_compile_tensor(
                 model.state(),
@@ -650,7 +653,7 @@ impl<M: Module> CraneliftModule<M> {
             let mut codegen = CraneliftCodeGen::new(self, model, arg_names, arg_types);
 
             if let Some(out) = model.out() {
-                codegen.jit_compile_tensors(time_and_state_defns(model), false)?;
+                codegen.jit_compile_tensors(model, &TIME_AND_STATE, false)?;
 
                 codegen.jit_compile_tensor(out, None, false)?;
             }
@@ -675,7 +678,7 @@ impl<M: Module> CraneliftModule<M> {
             let mut codegen = CraneliftCodeGen::new(self, model, arg_names, arg_types);
 
             if let Some(stop) = model.stop() {
-                codegen.jit_compile_tensors(time_and_state_defns(model), false)?;
+                codegen.jit_compile_tensors(model, &TIME_AND_STATE, false)?;
 
                 let root = *codegen.variables.get("root").unwrap();
                 codegen.jit_compile_tensor(stop, Some(root), false)?;
@@ -700,7 +703,7 @@ impl<M: Module> CraneliftModule<M> {
             let mut codegen = CraneliftCodeGen::new(self, model, arg_names, arg_types);
 
             if let Some(reset) = model.reset() {
-                codegen.jit_compile_tensors(time_and_state_defns(model), false)?;
+                codegen.jit_compile_tensors(model, &TIME_AND_STATE, false)?;
 
                 let reset_ptr = *codegen.variables.get("reset").unwrap();
                 codegen.jit_compile_tensor(reset, Some(reset_ptr), false)?;
@@ -726,7 +729,8 @@ impl<M: Module> CraneliftModule<M> {
 
             // TODO: could split state dep defns into before and after F
             codegen.jit_compile_tensors(
-                model.time_dep_defns().iter().chain(model.state_dep_defns()),
+                model,
+                &[TensorGroup::TimeDep, TensorGroup::StateDep],
                 false,
             )?;
 
@@ -755,10 +759,8 @@ impl<M: Module> CraneliftModule<M> {
             // only put code in this function if we have a state_dot and lhs
             if model.state_dot().is_some() && model.lhs().is_some() {
                 codegen.jit_compile_tensors(
-                    model
-                        .time_dep_defns()
-                        .iter()
-                        .chain(model.dstate_dep_defns()),
+                    model,
+                    &[TensorGroup::TimeDep, TensorGroup::DStateDep],
                     false,
                 )?;
 
@@ -1211,6 +1213,7 @@ struct CraneliftCodeGen<'a, M: Module> {
     constants: GlobalValue,
     model_index_global: GlobalValue,
     threaded: bool,
+    stages: &'a GroupStages,
 }
 
 impl<'ctx, M: Module> CraneliftCodeGen<'ctx, M> {
@@ -1804,20 +1807,30 @@ impl<'ctx, M: Module> CraneliftCodeGen<'ctx, M> {
         }
     }
 
-    /// Compile the tensors into `data`, with a barrier after each tensor. If `with_tangent`, the
-    /// tangent of each tensor follows its primal, because the tangents of the later tensors read
-    /// the primal values.
-    fn jit_compile_tensors<'t>(
+    /// Compile the tensors of the groups into `data`, with a barrier after each stage. In one stage,
+    /// a tensor reads only elements that the same thread wrote, because the stages are from
+    /// [crate::discretise::TensorDepGraph::merged_stages]. If `with_tangent`, the tangent of each
+    /// tensor follows its primal, because the tangents of the later tensors read the primal values.
+    fn jit_compile_tensors(
         &mut self,
-        tensors: impl IntoIterator<Item = &'t Tensor<'t>>,
+        model: &DiscreteModel,
+        groups: &[TensorGroup],
         with_tangent: bool,
     ) -> Result<()> {
-        for (nbarrier, tensor) in (0i64..).zip(tensors) {
-            self.jit_compile_tensor(tensor, None, false)?;
-            if with_tangent {
-                self.jit_compile_tensor(tensor, None, true)?;
+        let mut nbarrier = 0;
+        let stages = self.stages;
+        for group in groups {
+            let tensors = group.defns(model);
+            for stage in &stages[group] {
+                for &index in stage {
+                    self.jit_compile_tensor(&tensors[index], None, false)?;
+                    if with_tangent {
+                        self.jit_compile_tensor(&tensors[index], None, true)?;
+                    }
+                }
+                self.jit_compile_call_barrier(nbarrier);
+                nbarrier += 1;
             }
-            self.jit_compile_call_barrier(nbarrier);
         }
         Ok(())
     }
@@ -1852,20 +1865,13 @@ impl<'ctx, M: Module> CraneliftCodeGen<'ctx, M> {
                 .is_none_or(|b| b.expr_layout().rank() == 0)
         {
             // if threaded then only the first thread will evaluate the scalar
-            let mut exit_block = None;
-            if self.threaded {
-                let thread_id = self.variables.get("threadId").unwrap();
-                let thread_id = self.builder.use_var(*thread_id);
-                let is_first_thread = self.builder.ins().icmp_imm(IntCC::Equal, thread_id, 0);
-                exit_block = Some(self.builder.create_block());
-                let next_block = self.builder.create_block();
-                self.builder
-                    .ins()
-                    .brif(is_first_thread, next_block, &[], exit_block.unwrap(), &[]);
-                self.builder.seal_block(next_block);
-                self.builder.switch_to_block(next_block);
-            }
             let elmt = a.elmts().first().unwrap();
+            let exit_block = if self.threaded {
+                let (_, _, exit_block) = self.jit_thread_limits(elmt.thread_partition());
+                Some(exit_block)
+            } else {
+                None
+            };
             let expr = if is_tangent {
                 elmt.tangent_expr()
             } else {
@@ -1943,22 +1949,39 @@ impl<'ctx, M: Module> CraneliftCodeGen<'ctx, M> {
         ss
     }
 
-    fn jit_threading_limits(&mut self, size: Value) -> (Value, Value, Block) {
-        let one = self.builder.ins().iconst(self.int_type, 1);
+    /// The first and the last (exclusive) iteration of the outer loop for this thread, and the exit
+    /// block. If this range is empty, the thread goes to the exit block.
+    fn jit_thread_limits(&mut self, partition: ThreadPartition) -> (Value, Value, Block) {
+        let size = self.partition_size(partition);
         let thread_id = self.variables.get("threadId").unwrap();
         let thread_id = self.builder.use_var(*thread_id);
-        let thread_dim = self.variables.get("threadDim").unwrap();
-        let thread_dim = self.builder.use_var(*thread_dim);
+        let (start, end, done) = match partition {
+            ThreadPartition::FirstThread { .. } => {
+                let start = self.builder.ins().iconst(self.int_type, 0);
+                let done = self.builder.ins().icmp_imm(IntCC::NotEqual, thread_id, 0);
+                (start, size, done)
+            }
+            ThreadPartition::Split { .. } => {
+                let one = self.builder.ins().iconst(self.int_type, 1);
+                let thread_dim = self.variables.get("threadDim").unwrap();
+                let thread_dim = self.builder.use_var(*thread_dim);
 
-        // start index is i * size / thread_dim
-        let i_times_size = self.builder.ins().imul(thread_id, size);
-        let start = self.builder.ins().udiv(i_times_size, thread_dim);
+                // start index is i * size / thread_dim
+                let i_times_size = self.builder.ins().imul(thread_id, size);
+                let start = self.builder.ins().udiv(i_times_size, thread_dim);
 
-        // if start index is equal or greater than size then we are done and can exit
-        let done = self
-            .builder
-            .ins()
-            .icmp(IntCC::UnsignedGreaterThanOrEqual, start, size);
+                // the ending index for thread i is (i+1) * size / thread_dim
+                let i_plus_one = self.builder.ins().iadd(thread_id, one);
+                let i_plus_one_times_size = self.builder.ins().imul(i_plus_one, size);
+                let end = self.builder.ins().udiv(i_plus_one_times_size, thread_dim);
+
+                // the loops calculate at least one element, so a thread with an empty range must
+                // not start them
+                let done = self.builder.ins().icmp(IntCC::Equal, start, end);
+                (start, end, done)
+            }
+        };
+
         let exit_block = self.builder.create_block();
         let next_block = self.builder.create_block();
         self.builder
@@ -1967,14 +1990,14 @@ impl<'ctx, M: Module> CraneliftCodeGen<'ctx, M> {
         self.builder.seal_block(next_block);
         self.builder.switch_to_block(next_block);
 
-        // the ending index for thread i is min((i+1) * size / thread_dim, size)
-        let i_plus_one = self.builder.ins().iadd(thread_id, one);
-        let i_plus_one_times_size = self.builder.ins().imul(i_plus_one, size);
-        let end = self.builder.ins().udiv(i_plus_one_times_size, thread_dim);
-        let end_less_than_size = self.builder.ins().icmp(IntCC::UnsignedLessThan, end, size);
-        let end = self.builder.ins().select(end_less_than_size, end, size);
-
         (start, end, exit_block)
+    }
+
+    /// The number of iterations of the outer loop as a constant
+    fn partition_size(&mut self, partition: ThreadPartition) -> Value {
+        self.builder
+            .ins()
+            .iconst(self.int_type, i64::try_from(partition.n()).unwrap())
     }
 
     // for dense blocks we can loop through the nested loops to calculate the index, then we compile the expression passing in this index
@@ -2036,12 +2059,9 @@ impl<'ctx, M: Module> CraneliftCodeGen<'ctx, M> {
             };
 
         // we will thread the output loop, except if we are contracting to a scalar
+        let partition = elmt.thread_partition();
         let (thread_start, thread_end, exit_block) = if self.threaded {
-            let expr_shape0 = self
-                .builder
-                .ins()
-                .iconst(int_type, *expr_shape.get(0).unwrap_or(&1));
-            let (start, end, exit_block) = self.jit_threading_limits(expr_shape0);
+            let (start, end, exit_block) = self.jit_thread_limits(partition);
             (Some(start), Some(end), Some(exit_block))
         } else {
             (None, None, None)
@@ -2161,6 +2181,11 @@ impl<'ctx, M: Module> CraneliftCodeGen<'ctx, M> {
             // increment index
             let next_index = self.builder.ins().iadd(indices[i], one);
             let block = self.builder.create_block();
+            let n = if i == 0 {
+                i64::try_from(partition.n()).unwrap()
+            } else {
+                expr_shape[i]
+            };
             let loop_cond = if i == 0 && self.threaded {
                 self.builder
                     .ins()
@@ -2168,7 +2193,7 @@ impl<'ctx, M: Module> CraneliftCodeGen<'ctx, M> {
             } else {
                 self.builder
                     .ins()
-                    .icmp_imm(IntCC::UnsignedLessThan, next_index, expr_shape[i])
+                    .icmp_imm(IntCC::UnsignedLessThan, next_index, n)
             };
 
             self.builder
@@ -2211,14 +2236,12 @@ impl<'ctx, M: Module> CraneliftCodeGen<'ctx, M> {
             .unwrap();
         let translation_index = translation_index + translation.get_from_index_in_data_layout();
 
-        let final_contract_index = self
-            .builder
-            .ins()
-            .iconst(int_type, i64::try_from(elmt.layout().nnz()).unwrap());
+        let partition = elmt.thread_partition();
+        let final_contract_index = self.partition_size(partition);
 
         // we will thread the length of the contract index (the outer loop)
         let (thread_start, thread_end, exit_block) = if self.threaded {
-            let (start, end, exit_block) = self.jit_threading_limits(final_contract_index);
+            let (start, end, exit_block) = self.jit_thread_limits(partition);
             (Some(start), Some(end), Some(exit_block))
         } else {
             (None, None, None)
@@ -2393,14 +2416,12 @@ impl<'ctx, M: Module> CraneliftCodeGen<'ctx, M> {
         // loop through the non-zero elements
         let zero = self.builder.ins().iconst(int_type, 0);
         let one = self.builder.ins().iconst(int_type, 1);
-        let end_index = self
-            .builder
-            .ins()
-            .iconst(int_type, i64::try_from(elmt.layout().nnz()).unwrap());
+        let partition = elmt.thread_partition();
+        let end_index = self.partition_size(partition);
 
         // we will thread the length of the nnzs (the outer loop)
         let (thread_start, thread_end, exit_block) = if self.threaded {
-            let (start, end, exit_block) = self.jit_threading_limits(end_index);
+            let (start, end, exit_block) = self.jit_thread_limits(partition);
             (Some(start), Some(end), Some(exit_block))
         } else {
             (None, None, None)
@@ -2493,14 +2514,12 @@ impl<'ctx, M: Module> CraneliftCodeGen<'ctx, M> {
         let zero = self.builder.ins().iconst(int_type, 0);
         let one = self.builder.ins().iconst(int_type, 1);
         let block = self.builder.create_block();
-        let end_index = self
-            .builder
-            .ins()
-            .iconst(int_type, i64::try_from(elmt.expr_layout().nnz()).unwrap());
+        let partition = elmt.thread_partition();
+        let end_index = self.partition_size(partition);
 
         // we will thread the length of the nnzs (the outer loop)
         let (thread_start, thread_end, exit_block) = if self.threaded {
-            let (start, end, exit_block) = self.jit_threading_limits(end_index);
+            let (start, end, exit_block) = self.jit_thread_limits(partition);
             (Some(start), Some(end), Some(exit_block))
         } else {
             (None, None, None)
@@ -2773,6 +2792,7 @@ impl<'ctx, M: Module> CraneliftCodeGen<'ctx, M> {
             functions: HashMap::new(),
             layout: &module.layout,
             threaded: module.threaded,
+            stages: &module.stages,
             model_index_global,
         };
 

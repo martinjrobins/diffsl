@@ -66,7 +66,7 @@ pub struct Env {
 }
 
 impl Env {
-    fn eval_const_integer_expr(expr: &Ast) -> Option<i64> {
+    pub(crate) fn eval_const_integer_expr(expr: &Ast) -> Option<i64> {
         match &expr.kind {
             AstKind::Integer(v) => Some(*v),
             AstKind::Number(v) => {

@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Ok, Result};
 use codegen::ir::{AtomicRmwOp, FuncRef, GlobalValue, StackSlot};
 use cranelift::prelude::*;
-use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_jit::{ArenaMemoryProvider, JITBuilder, JITModule};
 use cranelift_module::{DataDescription, DataId, FuncId, FuncOrDataId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use std::collections::HashMap;
@@ -1181,6 +1181,13 @@ impl CodegenModuleCompile for CraneliftModule<JITModule> {
             );
         }
 
+        // code and data refer to each other with 32-bit offsets, so they must be within 2 GiB:
+        // one reserved region keeps them together, where separate mappings can land far apart.
+        // ponytail: 1 GiB of address space per module, never freed (like the default provider's
+        // pages); free it on drop if a process makes very many modules
+        let arena = ArenaMemoryProvider::new_with_size(1 << 30)
+            .map_err(|e| anyhow!("Failed to reserve JIT memory: {e}"))?;
+        builder.memory_provider(Box::new(arena));
         let module = JITModule::new(builder);
         Self::new(
             triple,

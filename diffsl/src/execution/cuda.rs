@@ -6,7 +6,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
-use cudarc::driver::{result, sys, CudaContext, CudaFunction, CudaModule};
+use cudarc::driver::{result, sys, CudaContext, CudaFunction, CudaModule, CudaSlice, DevicePtr};
 use cudarc::nvrtc::Ptx;
 
 use super::compiler::CompilerOptions;
@@ -65,6 +65,9 @@ pub struct CudaCompiler<T: Scalar> {
     kernels: HashMap<String, CudaFunction>,
     dims: (usize, usize, usize, usize, usize, bool, bool),
     threads_per_lane: Option<u32>,
+    /// One lane of zero states, the primal `v` of `mass_rgrad`, and its address.
+    _zero_state: CudaSlice<u8>,
+    zero_state_ptr: sys::CUdeviceptr,
     _marker: PhantomData<T>,
 }
 
@@ -95,12 +98,18 @@ impl<T: Scalar> CudaCompiler<T> {
                 Some((name.to_string(), kernel))
             })
             .collect();
+        let stream = ctx.default_stream();
+        let zero_state = stream.alloc_zeros::<u8>((ptx.dims.0 * size_of::<T>()).max(1))?;
+        stream.synchronize()?;
+        let zero_state_ptr = zero_state.device_ptr(&stream).0;
         Ok(Self {
             ctx,
             _module: module,
             kernels,
             dims: ptx.dims,
             threads_per_lane: None,
+            _zero_state: zero_state,
+            zero_state_ptr,
             _marker: PhantomData,
         })
     }
@@ -558,10 +567,15 @@ impl<T: Scalar> CudaCompiler<T> {
         dmv: DeviceSlice<T>,
         stream: sys::CUstream,
     ) {
-        // `v` and `mv` are not read: the mass function is linear and `mv` is `DupNoNeed`
+        if !self.has_mass() {
+            panic!("Model does not have a mass function");
+        }
+        // the tensors that depend on `v` are computed, so it must be valid, but the mass function
+        // is linear so its value has no effect. `mv` is not read: the result arg is `DupNoNeed`
+        let v = DeviceSlice::new(self.zero_state_ptr, self.number_of_states());
         let args = [
             KernelArg::Real(t),
-            KernelArg::Null,
+            self.state(v, "v"),
             self.state_mut(dv, "dv"),
             self.data_mut(data, "data"),
             self.data_mut(ddata, "ddata"),

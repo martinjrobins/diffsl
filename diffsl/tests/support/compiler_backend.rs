@@ -37,7 +37,7 @@ macro_rules! backend {
                 fn $name(&self $(, $arg: $ty)*) $(-> $ret)?;
             )*
             $(
-                #[allow(clippy::too_many_arguments, unused_variables)]
+                #[allow(clippy::too_many_arguments, unused_variables, dead_code)]
                 fn $name2(&self $(, $arg2: $ty2)*) {
                     panic!("module does not support second-order autograd")
                 }

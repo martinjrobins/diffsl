@@ -217,10 +217,10 @@ impl<T: Scalar> CudaCompiler<T> {
         } else {
             self.threads_per_lane()
         };
-        let nthreads = u32::try_from(nlanes as u64 * tpl as u64).expect("too many lanes");
+        let nlanes32 = u32::try_from(nlanes).expect("too many lanes");
 
-        // one 8-byte slot per kernel parameter, holding its value
-        let mut slots: Vec<u64> = vec![nlanes as u64, tpl as u64];
+        // one 8-byte slot per kernel parameter, holding its value; slot 2 is the lane offset
+        let mut slots: Vec<u64> = vec![nlanes as u64, tpl as u64, 0];
         for (i, arg) in args.iter().enumerate() {
             match arg {
                 KernelArg::Real(v) => slots.push(to_slot(*v)),
@@ -235,23 +235,37 @@ impl<T: Scalar> CudaCompiler<T> {
             .iter_mut()
             .map(|s| s as *mut u64 as *mut c_void)
             .collect();
-        let grid = (nthreads.div_ceil(BLOCK_SIZE), 1, 1);
         self.ctx
             .bind_to_thread()
             .expect("Failed to bind the CUDA context");
-        // SAFETY: the slots follow the kernel's params (see `compile_kernel`), each value at the
-        // start of its slot, and the shapes checked above keep every lane inside its slice
-        unsafe {
-            result::launch_kernel(
-                kernel.cu_function(),
-                grid,
-                (BLOCK_SIZE, 1, 1),
-                0,
-                stream,
-                &mut params,
-            )
+        // every thread of a block must run a lane, so the lanes that don't fill a block run in a
+        // smaller block of their own
+        let lanes_per_block = BLOCK_SIZE / tpl;
+        let full_blocks = nlanes32 / lanes_per_block;
+        let rest = nlanes32 % lanes_per_block;
+        let launches = [
+            (full_blocks, lanes_per_block, 0),
+            (1, rest, full_blocks * lanes_per_block),
+        ];
+        for (blocks, lanes, lane_offset) in launches {
+            if blocks == 0 || lanes == 0 {
+                continue;
+            }
+            // SAFETY: `params` points to `slots`, which follow the kernel's params (see
+            // `compile_kernel`), each value at the start of its slot. The launch copies them.
+            unsafe {
+                *params[2].cast::<u64>() = lane_offset as u64;
+                result::launch_kernel(
+                    kernel.cu_function(),
+                    (blocks, 1, 1),
+                    (lanes * tpl, 1, 1),
+                    0,
+                    stream,
+                    &mut params,
+                )
+            }
+            .unwrap_or_else(|e| panic!("Failed to launch {name}_kernel: {e}"));
         }
-        .unwrap_or_else(|e| panic!("Failed to launch {name}_kernel: {e}"));
     }
 
     pub fn set_u0(&self, yy: DeviceSlice<T>, data: DeviceSlice<T>, stream: sys::CUstream) {

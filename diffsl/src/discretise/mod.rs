@@ -1,3 +1,6 @@
+pub mod dep_graph;
+pub use dep_graph::{ReadAccess, TensorDepGraph, TensorGroup, TensorNode, TensorRead};
+
 pub mod discrete_model;
 pub use discrete_model::DiscreteModel;
 

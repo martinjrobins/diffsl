@@ -1808,8 +1808,8 @@ impl<'ctx, M: Module> CraneliftCodeGen<'ctx, M> {
     }
 
     /// Compile the tensors of the groups into `data`, with a barrier after each stage. In one stage,
-    /// a tensor can read elements that the same thread wrote before, because blocks of the same
-    /// length have the same [ThreadPartition]. If `with_tangent`, the tangent of each
+    /// a tensor reads only elements that the same thread wrote, because the stages are from
+    /// [crate::discretise::TensorDepGraph::merged_stages]. If `with_tangent`, the tangent of each
     /// tensor follows its primal, because the tangents of the later tensors read the primal values.
     fn jit_compile_tensors(
         &mut self,

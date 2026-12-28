@@ -1640,10 +1640,10 @@ impl<'ctx> CodeGen<'ctx> {
         self.stages[&group].len() as u64
     }
 
-    /// Compiles the tensors of a group, with a barrier after each stage. In one stage, a tensor can
-    /// read elements that the same thread wrote before, because blocks of the same length have the
-    /// same [ThreadPartition]. `barrier_start` is the number of barriers before this
-    /// group.
+    /// Compiles the tensors of a group, with a barrier after each stage. In one stage, a tensor
+    /// reads only elements that the same thread wrote, because the stages are from
+    /// [crate::discretise::TensorDepGraph::merged_stages]. `barrier_start` is the number of barriers
+    /// before this group.
     fn jit_compile_group(
         &mut self,
         model: &DiscreteModel,

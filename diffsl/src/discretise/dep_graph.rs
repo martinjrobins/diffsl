@@ -203,10 +203,15 @@ fn read_access(
             return None;
         }
         let start = offset + read.start;
-        let mut writers = source.elmts().iter().filter(|b| start_of(b) == start);
+        // the blocks that write to the elements of the read, blocks of one tensor can overlap
+        let mut writers = source.elmts().iter().filter(|b| {
+            let len = b.shape().get(0).map_or(1, |&len| len as i64);
+            start_of(b) < start + n && start < start_of(b) + len
+        });
         let writer = writers.next()?;
         let same_thread = writer.thread_partition() == block.thread_partition();
-        (writers.next().is_none() && iterations(writer)? == n && same_thread).then_some(())
+        let only_writer = writers.next().is_none() && start_of(writer) == start;
+        (only_writer && iterations(writer)? == n && same_thread).then_some(())
     };
     match same_iteration() {
         Some(()) => ReadAccess::SameIteration,
@@ -412,8 +417,6 @@ impl fmt::Display for TensorDepGraph {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
     use super::super::ThreadPartition;
     use super::*;
     use crate::parser::parse_ds_string;
@@ -529,6 +532,7 @@ mod tests {
         assert_eq!(stages(&g, TensorGroup::StateDep), [["a"], ["b"]]);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn reads_agree_with_dependents() {
         let text = std::fs::read_to_string("benches/pybamm_dfn.diffsl").unwrap();
@@ -538,7 +542,8 @@ mod tests {
             for block in tensor.elmts() {
                 let mut reads = Vec::new();
                 collect_reads(block.expr(), block, &mut reads);
-                let names: HashSet<&str> = reads.into_iter().map(|(name, _)| name).collect();
+                let names: std::collections::HashSet<&str> =
+                    reads.into_iter().map(|(name, _)| name).collect();
                 assert_eq!(names, block.expr().get_dependents());
             }
         }
@@ -607,6 +612,8 @@ mod tests {
             // the slice does not agree with a block
             "a_i { 2 * u_i, 3 * u_i } b_i { a_i[1:3] }",
             "a_i { x, y, 2 * x } b_i { a_i[0:2] }",
+            // a second block of a overlaps the first
+            "k_i { (0:4): 1 } a_i { (0:4): x * k_i, (2:4): 3 } b_i { a_i }",
             // the block of a is longer, so its threads have different ranges
             "k_i { 1, 2, 3 } a_i { x * k_i } b_i { a_i[0:2] }",
             "a_i { 2 * u_i, 3 * u_i } b_i { 2 * a_i }",

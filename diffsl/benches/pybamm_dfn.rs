@@ -124,7 +124,7 @@ fn pybamm_dfn_build(bencher: Bencher) {
 }
 
 /// Compares the evaluation time for different numbers of threads
-#[cfg(feature = "rayon")]
+#[cfg(all(feature = "rayon", any(feature = "llvm", feature = "cranelift")))]
 mod threads {
     use super::*;
     use diffsl::execution::compiler::{CompilerMode, CompilerOptions};

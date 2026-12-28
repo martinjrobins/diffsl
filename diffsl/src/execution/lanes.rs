@@ -136,11 +136,6 @@ impl<'a, T> LaneArg<'a, T> {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct SendPtr<T>(pub(crate) *mut T);
-unsafe impl<T> Send for SendPtr<T> {}
-unsafe impl<T> Sync for SendPtr<T> {}
-
-#[derive(Clone, Copy)]
 pub(crate) struct SendPtrs<T, const N: usize>(pub(crate) [*mut T; N]);
 unsafe impl<T, const N: usize> Send for SendPtrs<T, N> {}
 unsafe impl<T, const N: usize> Sync for SendPtrs<T, N> {}

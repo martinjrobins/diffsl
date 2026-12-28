@@ -1080,6 +1080,18 @@ impl<'s> DiscreteModel<'s> {
         self.dstate_dep_defns.as_ref()
     }
 
+    /// Estimated operations of the right-hand side: over its blocks, expression elements (each
+    /// element of a contraction) times operations per element.
+    pub fn rhs_work(&self) -> usize {
+        self.time_dep_defns
+            .iter()
+            .chain(&self.state_dep_defns)
+            .chain(std::iter::once(&self.rhs))
+            .flat_map(|t| t.elmts())
+            .map(|b| b.expr_layout().nnz() * expr_ops(b.expr()).max(1))
+            .sum()
+    }
+
     pub fn state(&self) -> &Tensor<'s> {
         &self.state
     }
@@ -1196,6 +1208,19 @@ impl<'s> DiscreteModel<'s> {
     }
 }
 
+/// Operations per element of `expr`. A function call counts as [CALL_OPS]: `sin` takes about as
+/// long as 10 multiplies.
+fn expr_ops(expr: &Ast) -> usize {
+    const CALL_OPS: usize = 10;
+    match &expr.kind {
+        AstKind::Binop(b) => 1 + expr_ops(&b.left) + expr_ops(&b.right),
+        AstKind::Monop(m) => 1 + expr_ops(&m.child),
+        AstKind::Call(c) => CALL_OPS + c.args.iter().map(|a| expr_ops(a)).sum::<usize>(),
+        AstKind::CallArg(a) => expr_ops(&a.expression),
+        _ => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{
@@ -1205,6 +1230,26 @@ mod tests {
         parser::{parse_ds_string, parse_ms_string},
     };
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn rhs_work_counts_contractions_and_calls() {
+        let work = |text: &str| {
+            let model = parse_ds_string(text).unwrap();
+            DiscreteModel::build("work", &model).unwrap().rhs_work()
+        };
+        // a copy is one operation per element
+        assert_eq!(work("u_i { x = 1, y = 2 } F_i { u_i }"), 2);
+        // 3x3 contraction: 9 elements of a multiply
+        assert_eq!(
+            work("A_ij { (0:3,0:3): 1 } u_i { (0:3): 1 } F_i { A_ij * u_j }"),
+            9
+        );
+        // multiply, sin, subtract
+        assert_eq!(
+            work("A_ij { (0:3,0:3): 1 } u_i { (0:3): 1 } F_i { A_ij * sin(u_j) - u_i }"),
+            9 * 12
+        );
+    }
 
     fn write_temp_tns(name: &str, contents: &str) -> String {
         let unique = SystemTime::now()

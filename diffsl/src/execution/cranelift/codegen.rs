@@ -134,8 +134,8 @@ impl<M: Module> CraneliftModule<M> {
         self.ctx.func.signature.params.clear();
         self.ctx.func.signature.returns.clear();
 
-        // arg is the number of threads
-        let arg_types = &[self.int_type];
+        // args are the count to wait for and the number of threads
+        let arg_types = &[self.int_type, self.int_type];
         for ty in arg_types {
             self.ctx.func.signature.params.push(AbiParam::new(*ty));
         }
@@ -148,15 +148,25 @@ impl<M: Module> CraneliftModule<M> {
             module.declare_data_in_func(self.thread_counter.unwrap(), builder.func);
 
         let entry_block = builder.create_block();
+        let count_block = builder.create_block();
         let wait_loop_block = builder.create_block();
         let barrier_done_block = builder.create_block();
 
         builder.append_block_params_for_function_params(entry_block);
         let thread_count = builder.block_params(entry_block)[0];
+        let num_threads = builder.block_params(entry_block)[1];
 
         // Tell the builder to emit code in this block.
         builder.switch_to_block(entry_block);
         builder.seal_block(entry_block);
+
+        // one thread has no one to wait for: skip the shared counter, so that lanes can run at once
+        let single_thread = builder.ins().icmp_imm(IntCC::Equal, num_threads, 1);
+        builder
+            .ins()
+            .brif(single_thread, barrier_done_block, &[], count_block, &[]);
+        builder.switch_to_block(count_block);
+        builder.seal_block(count_block);
 
         // load the total thread count
         let thread_counter = builder
@@ -588,6 +598,7 @@ impl<M: Module> CraneliftModule<M> {
         let calc_out = ret.compile_calc_out(model)?;
         let _set_id = ret.compile_set_id(model)?;
         let _get_dims = ret.compile_get_dims(model)?;
+        let _get_rhs_work = ret.compile_get_rhs_work(model)?;
         let set_inputs = ret.compile_set_inputs(model)?;
         let _get_inputs = ret.compile_get_inputs(model)?;
         let _set_constants = ret.compile_set_constants(model, constants_use_jit)?;
@@ -774,6 +785,25 @@ impl<M: Module> CraneliftModule<M> {
             codegen.builder.finalize();
         }
         self.declare_function("mass")
+    }
+
+    fn compile_get_rhs_work(&mut self, model: &DiscreteModel) -> Result<FuncId> {
+        let arg_types = &[self.int_ptr_type];
+        let arg_names = &["work"];
+        {
+            let mut codegen = CraneliftCodeGen::new(self, model, arg_names, arg_types);
+            let work = u32::try_from(model.rhs_work()).unwrap_or(u32::MAX);
+            let val = codegen
+                .builder
+                .ins()
+                .iconst(codegen.int_type, i64::from(work));
+            let ptr = codegen.variables.get("work").unwrap();
+            let ptr = codegen.builder.use_var(*ptr);
+            codegen.builder.ins().store(codegen.mem_flags, val, ptr, 0);
+            codegen.builder.ins().return_(&[]);
+            codegen.builder.finalize();
+        }
+        self.declare_function("get_rhs_work")
     }
 
     fn compile_get_dims(&mut self, model: &DiscreteModel) -> Result<FuncId> {
@@ -1033,7 +1063,7 @@ impl CodegenModuleCompile for CraneliftModule<ObjectModule> {
         real_type: RealType,
         _code: Option<&str>,
     ) -> Result<Self> {
-        let thread_dim = options.mode.thread_dim(model.state().nnz());
+        let thread_dim = options.mode.thread_dim(model.rhs_work());
         let threaded = thread_dim > 1;
 
         let triple = triple.unwrap_or(Triple::host());
@@ -1058,7 +1088,7 @@ impl CodegenModuleCompile for CraneliftModule<JITModule> {
         real_type: RealType,
         _code: Option<&str>,
     ) -> Result<Self> {
-        let thread_dim = options.mode.thread_dim(model.state().nnz());
+        let thread_dim = options.mode.thread_dim(model.rhs_work());
         let threaded = thread_dim > 1;
 
         let triple = triple.unwrap_or(Triple::host());
@@ -1255,7 +1285,9 @@ impl<'ctx, M: Module> CraneliftCodeGen<'ctx, M> {
         let nbarrier = self.builder.ins().iconst(self.int_type, nbarrier + 1);
         let thread_dim_mul_nbarrier = self.builder.ins().imul(thread_dim, nbarrier);
         let barrier = self.get_function("barrier", false).unwrap();
-        self.builder.ins().call(barrier, &[thread_dim_mul_nbarrier]);
+        self.builder
+            .ins()
+            .call(barrier, &[thread_dim_mul_nbarrier, thread_dim]);
     }
     fn jit_compile_expr(
         &mut self,

@@ -59,8 +59,9 @@ use lazy_static::lazy_static;
 
 #[path = "gpu.rs"]
 mod gpu;
-pub(crate) use gpu::KERNEL_FUNCTIONS;
 use gpu::NVPTX_TRIPLE;
+#[cfg(feature = "cuda")]
+pub(crate) use gpu::{is_unthreaded, KERNEL_FUNCTIONS};
 use std::sync::Mutex;
 
 lazy_static! {
@@ -473,7 +474,7 @@ impl LlvmModule {
             // the constants are computed now and stored in the module
             options.constants_use_jit = false;
         }
-        let thread_dim = options.mode.thread_dim(model.state().nnz());
+        let thread_dim = options.mode.thread_dim(model.rhs_work());
         let threaded = gpu || thread_dim > 1;
         if (unsafe { LLVMIsMultithreaded() } <= 0) {
             return Err(anyhow!(
@@ -510,6 +511,7 @@ impl LlvmModule {
         let calc_out_full = module.codegen_mut().compile_calc_out(model, true, code)?;
         let _set_id = module.codegen_mut().compile_set_id(model)?;
         let _get_dims = module.codegen_mut().compile_get_dims(model)?;
+        let _get_rhs_work = module.codegen_mut().compile_get_rhs_work(model)?;
         let set_inputs = module.codegen_mut().compile_inputs(model, false)?;
         let _get_inputs = module.codegen_mut().compile_inputs(model, true)?;
         let _set_constants =
@@ -1573,7 +1575,12 @@ impl<'ctx> CodeGen<'ctx> {
             .build_int_mul(barrier_num, thread_count, "barrier_num_times_thread_count")
             .unwrap();
 
-        self.jit_barrier_wait(function, barrier_num_times_thread_count, barrier_done_block)
+        self.jit_barrier_wait(
+            function,
+            thread_count,
+            barrier_num_times_thread_count,
+            barrier_done_block,
+        )
     }
 
     fn compile_barrier_grad(&mut self) -> Result<FunctionValue<'ctx>> {
@@ -1634,6 +1641,7 @@ impl<'ctx> CodeGen<'ctx> {
 
         self.jit_barrier_wait(
             function,
+            thread_count,
             twice_total_barriers_minus_barrier_num_times_thread_count,
             barrier_done_block,
         )
@@ -1644,6 +1652,7 @@ impl<'ctx> CodeGen<'ctx> {
     fn jit_barrier_wait(
         &mut self,
         function: FunctionValue<'ctx>,
+        thread_count: IntValue<'ctx>,
         count: IntValue<'ctx>,
         barrier_done_block: BasicBlock<'ctx>,
     ) -> Result<FunctionValue<'ctx>> {
@@ -1655,6 +1664,21 @@ impl<'ctx> CodeGen<'ctx> {
             self.builder.build_return(None)?;
             return Ok(function);
         }
+        // one thread has no one to wait for: skip the shared counter, so that lanes can run at once
+        let increment_block = self.context.append_basic_block(function, "count");
+        let single_thread = self.builder.build_int_compare(
+            IntPredicate::EQ,
+            thread_count,
+            self.int_type.const_int(1, false),
+            "single_thread",
+        )?;
+        self.builder.build_conditional_branch(
+            single_thread,
+            barrier_done_block,
+            increment_block,
+        )?;
+        self.builder.position_at_end(increment_block);
+
         let thread_counter = self.globals.thread_counter.unwrap().as_pointer_value();
         let wait_loop_block = self.context.append_basic_block(function, "wait_loop");
 
@@ -1865,9 +1889,10 @@ impl<'ctx> CodeGen<'ctx> {
                 )?;
                 if self.gpu {
                     // a padding thread, with `thread_id == thread_dim`, gets no elements
-                    let start = self.build_umin(start, size, "start_clamped")?;
-                    let end = self.build_umin(end, size, "end_clamped")?;
-                    (start, end)
+                    (
+                        self.build_umin(start, size, "start_clamped")?,
+                        self.build_umin(end, size, "end_clamped")?,
+                    )
                 } else {
                     (start, end)
                 }
@@ -4755,6 +4780,33 @@ impl<'ctx> CodeGen<'ctx> {
         )
     }
 
+    pub fn compile_get_rhs_work(&mut self, model: &DiscreteModel) -> Result<FunctionValue<'ctx>> {
+        self.clear();
+        let function = self.add_function(
+            "get_rhs_work",
+            &["work"],
+            &[self.int_ptr_type.into()],
+            None,
+            false,
+        );
+        let _block = self.start_function(function, None);
+        let work = u32::try_from(model.rhs_work()).unwrap_or(u32::MAX);
+        let ptr = function.get_nth_param(0).unwrap().into_pointer_value();
+        self.builder
+            .build_store(ptr, self.int_type.const_int(work.into(), false))?;
+        self.builder.build_return(None)?;
+
+        if function.verify(true) {
+            Ok(function)
+        } else {
+            function.print_to_stderr();
+            unsafe {
+                function.delete();
+            }
+            Err(anyhow!("Invalid generated function."))
+        }
+    }
+
     pub fn compile_get_dims(&mut self, model: &DiscreteModel) -> Result<FunctionValue<'ctx>> {
         self.clear();
         let fn_arg_names = &[
@@ -4791,52 +4843,20 @@ impl<'ctx> CodeGen<'ctx> {
 
         self.insert_indices();
 
-        let (
-            number_of_states,
-            number_of_inputs,
-            number_of_outputs,
-            data_len,
-            number_of_stop,
-            has_mass,
-            has_reset,
-        ) = self.dims(model);
-        let [number_of_states, number_of_inputs, number_of_outputs, data_len, number_of_stop] = [
-            number_of_states,
-            number_of_inputs,
-            number_of_outputs,
-            data_len,
-            number_of_stop,
-        ]
-        .map(|n| n as u64);
-        let (has_mass, has_reset) = (has_mass as u64, has_reset as u64);
-        self.builder.build_store(
-            *self.get_param("states"),
-            self.int_type.const_int(number_of_states, false),
-        )?;
-        self.builder.build_store(
-            *self.get_param("inputs"),
-            self.int_type.const_int(number_of_inputs, false),
-        )?;
-        self.builder.build_store(
-            *self.get_param("outputs"),
-            self.int_type.const_int(number_of_outputs, false),
-        )?;
-        self.builder.build_store(
-            *self.get_param("data"),
-            self.int_type.const_int(data_len, false),
-        )?;
-        self.builder.build_store(
-            *self.get_param("stop"),
-            self.int_type.const_int(number_of_stop, false),
-        )?;
-        self.builder.build_store(
-            *self.get_param("has_mass"),
-            self.int_type.const_int(has_mass, false),
-        )?;
-        self.builder.build_store(
-            *self.get_param("has_reset"),
-            self.int_type.const_int(has_reset, false),
-        )?;
+        let (states, inputs, outputs, data, stop, has_mass, has_reset) = self.dims(model);
+        let values = [
+            states as u64,
+            inputs as u64,
+            outputs as u64,
+            data as u64,
+            stop as u64,
+            has_mass as u64,
+            has_reset as u64,
+        ];
+        for (name, value) in fn_arg_names.iter().zip(values) {
+            self.builder
+                .build_store(*self.get_param(name), self.int_type.const_int(value, false))?;
+        }
         self.builder.build_return(None)?;
 
         if function.verify(true) {

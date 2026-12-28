@@ -6,7 +6,7 @@ use super::{
         JitFunctions, JitGetTensorFunctions, JitGradFunctions, JitGradGradFunctions,
         JitGradRFunctions, JitRevGradGradFunctions, JitSensGradFunctions, JitSensRevGradFunctions,
     },
-    lanes::{LaneArg, Lanes, SendPtr, SendPtrs},
+    lanes::{LaneArg, Lanes, SendPtrs},
     module::{CodegenModule, CodegenModuleCompile, CodegenModuleJit, CodegenModuleLink},
 };
 use crate::{discretise::DiscreteModel, execution::scalar::Scalar, parser::parse_ds_string};
@@ -48,11 +48,20 @@ pub struct Compiler<M: CodegenModule, T: Scalar> {
     data_size: usize,
     has_mass: bool,
     has_reset: bool,
+    /// `thread_dim` threads, that split one lane
     #[cfg(feature = "rayon")]
     thread_pool: Option<ThreadPool>,
     #[cfg(not(feature = "rayon"))]
     thread_pool: Option<()>,
     thread_lock: Option<std::sync::Mutex<()>>,
+    /// The thread budget, that runs lanes in parallel: `thread_pool` if it has the whole budget,
+    /// else this pool, built at the first call that needs it, so that a broadcast to
+    /// `thread_pool` wakes no idle threads
+    #[cfg(feature = "rayon")]
+    lane_pool: std::sync::OnceLock<ThreadPool>,
+    #[cfg(feature = "rayon")]
+    num_threads: usize,
+    lanes_per_task: usize,
     _module: M,
 }
 
@@ -74,29 +83,49 @@ pub enum CompilerMode {
 }
 
 impl CompilerMode {
-    /// number of threads to use
-    /// prefer the number of threads specified by the user (RAYON_NUM_THREADS)
-    /// if not specified, use the number of available threads
-    /// don't use more threads than the number of states
-    pub fn thread_dim(&self, number_of_states: usize) -> usize {
+    /// The thread budget: `n`, else RAYON_NUM_THREADS, else the number of available threads.
+    fn num_threads(&self) -> usize {
         match self {
-            CompilerMode::MultiThreaded(Some(n)) => min(*n, number_of_states),
+            CompilerMode::MultiThreaded(Some(n)) => (*n).max(1),
             CompilerMode::MultiThreaded(None) => {
                 let num_cpus = std::thread::available_parallelism()
                     .unwrap_or(NonZero::new(1).unwrap())
                     .get();
-                let thread_dim = std::env::var("RAYON_NUM_THREADS")
+                std::env::var("RAYON_NUM_THREADS")
                     .unwrap_or_else(|_| num_cpus.to_string())
                     .parse::<usize>()
                     .unwrap()
-                    .max(1);
-                let max_threads = (number_of_states / 10).max(1);
-                min(thread_dim, max_threads)
+                    .max(1)
             }
+            CompilerMode::SingleThreaded => 1,
+        }
+    }
+
+    /// The most threads that split one lane of `lane_work` ([DiscreteModel::rhs_work]): `n`, or
+    /// with `None`, threads of 25000 work each. Codegen emits barriers only if this is above 1.
+    pub fn thread_dim(&self, lane_work: usize) -> usize {
+        match self {
+            CompilerMode::MultiThreaded(Some(_)) => min(self.num_threads(), lane_work).max(1),
+            CompilerMode::MultiThreaded(None) => {
+                min(self.num_threads(), (lane_work / SPLIT_GRAIN).max(1))
+            }
+            CompilerMode::SingleThreaded => 1,
+        }
+    }
+
+    /// The fewest lanes that a thread runs in parallel with the others.
+    fn lanes_per_task(&self, lane_work: usize) -> usize {
+        match self {
+            CompilerMode::MultiThreaded(None) => LANE_GRAIN.div_ceil(lane_work.max(1)),
             _ => 1,
         }
     }
 }
+
+/// Work ([DiscreteModel::rhs_work]) per thread that splits a lane, to pay for its barriers.
+const SPLIT_GRAIN: usize = 25_000;
+/// Work per thread that runs lanes in parallel, to pay for waking it.
+const LANE_GRAIN: usize = 20_000;
 
 #[derive(Default)]
 pub struct CompilerOptions {
@@ -141,6 +170,11 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
             has_reset: false,
             thread_pool: None,
             thread_lock: None,
+            #[cfg(feature = "rayon")]
+            lane_pool: std::sync::OnceLock::new(),
+            #[cfg(feature = "rayon")]
+            num_threads: mode.num_threads(),
+            lanes_per_task: 1,
             _module: module,
         };
 
@@ -161,7 +195,16 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         ret.has_reset = has_reset;
         ret.data_size = data_size;
 
-        let thread_dim = mode.thread_dim(number_of_states);
+        let mut lane_work = 0;
+        unsafe { (ret.jit_functions.get_rhs_work)(&mut lane_work) };
+        let lane_work = lane_work as usize;
+        // only a module with barriers can split a lane
+        let thread_dim = if ret.jit_functions.barrier_init.is_some() {
+            mode.thread_dim(lane_work)
+        } else {
+            1
+        };
+        ret.lanes_per_task = mode.lanes_per_task(lane_work);
         #[cfg(feature = "rayon")]
         let (thread_pool, thread_lock) = if thread_dim > 1 {
             (
@@ -399,9 +442,9 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     }
 
     /// Calls `f` once per batch lane with each arg's pointer at the lane that feeds it (see
-    /// [crate::execution::lanes]). Lanes run in parallel when the module has no threads of its
-    /// own (`f` then gets `(0, 1)`), else serially, each split over the module's threads.
-    /// `threaded == false` calls `f` once per lane with `(0, 1)`.
+    /// [crate::execution::lanes]). Lanes run in parallel, each on one thread, if that uses at least
+    /// as many threads as splitting a lane; otherwise serially, each split unless
+    /// `threaded == false`.
     fn for_each_lane<const N: usize>(
         &self,
         args: [LaneArg<'_, T>; N],
@@ -409,25 +452,60 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         f: impl Fn([*mut T; N], u32, u32) + Sync + Send,
     ) {
         let lanes = Lanes::new(&args.map(|a| a.shape()));
-        let base = args.map(|a| SendPtr(a.ptr));
-        let run_lane = |l: usize| {
-            let ptrs: [*mut T; N] =
-                std::array::from_fn(|i| unsafe { base[i].0.add(lanes.offset(i, l)) });
-            let ptrs = SendPtrs(ptrs);
+        let base = SendPtrs(args.map(|a| a.ptr));
+        let run_lane = |l: usize, threaded: bool| {
+            let base = base.get();
+            let ptrs = SendPtrs(std::array::from_fn(|i| unsafe {
+                base[i].add(lanes.offset(i, l))
+            }));
             if threaded {
                 self.with_threading(|i, dim| f(ptrs.get(), i, dim));
             } else {
                 f(ptrs.get(), 0, 1);
             }
         };
-        let run_chunk = |c: usize| lanes.chunk(c).for_each(run_lane);
         #[cfg(feature = "rayon")]
-        if self.thread_pool.is_none() && lanes.nchunks() > 1 {
+        {
             use rayon::prelude::*;
-            (0..lanes.nchunks()).into_par_iter().for_each(run_chunk);
-            return;
+            let nchunks = lanes.nchunks();
+            let across = self
+                .num_threads
+                .min(nchunks)
+                .min(lanes.nlanes().div_ceil(self.lanes_per_task));
+            let split = self
+                .thread_pool
+                .as_ref()
+                .map_or(1, |p| p.current_num_threads());
+            // unthreaded functions (inputs) are too cheap to run lanes in parallel
+            if threaded && across > 1 && across >= split {
+                // with one thread a lane's barriers skip the module's barrier counter, so these
+                // can run beside a threaded call
+                let run_chunk = |c: usize| lanes.chunk(c).for_each(|l| run_lane(l, false));
+                self.lane_pool().install(|| {
+                    (0..nchunks)
+                        .into_par_iter()
+                        .with_min_len(nchunks.div_ceil(across))
+                        .for_each(run_chunk)
+                });
+                return;
+            }
         }
-        (0..lanes.nchunks()).for_each(run_chunk);
+        for l in 0..lanes.nlanes() {
+            run_lane(l, threaded);
+        }
+    }
+
+    #[cfg(feature = "rayon")]
+    fn lane_pool(&self) -> &ThreadPool {
+        match &self.thread_pool {
+            Some(pool) if pool.current_num_threads() == self.num_threads => pool,
+            _ => self.lane_pool.get_or_init(|| {
+                ThreadPoolBuilder::new()
+                    .num_threads(self.num_threads)
+                    .build()
+                    .expect("Failed to build the lane thread pool")
+            }),
+        }
     }
 
     fn set_constants(&mut self) {
@@ -1133,12 +1211,8 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     ) -> [LaneArg<'a, T>; N] {
         let mut args = vec![self.state(yy, "yy"), self.state(yy_t, "yy_t")];
         if let Some((dyy, dyy_t, mutable)) = dyy {
-            let (dyy, dyy_t) = (self.state(dyy, "dyy"), self.state(dyy_t, "dyy_t"));
-            if mutable {
-                args.extend([dyy.mutable(), dyy_t.mutable()]);
-            } else {
-                args.extend([dyy, dyy_t]);
-            }
+            let dyy = [self.state(dyy, "dyy"), self.state(dyy_t, "dyy_t")];
+            args.extend(dyy.map(|a| if mutable { a.mutable() } else { a }));
         }
         args.extend([
             self.data(data, "data").mutable(),
@@ -1789,6 +1863,33 @@ mod tests {
 
     generate_tests!(test_constants);
     generate_tests!(test_batched_lanes);
+    generate_tests!(test_rhs_work_from_module);
+
+    /// The module carries the work estimate, so a compiler without the model (from an object
+    /// file, say) chooses the same threads.
+    #[allow(dead_code)]
+    fn test_rhs_work_from_module<
+        M: CodegenModuleCompile + CodegenModuleJit,
+        T: Scalar + RelativeEq,
+    >() {
+        let text = "A_ij { (0:3,0:3): 1 } u_i { (0:3): 1 } F_i { A_ij * sin(u_j) - u_i }";
+        let model = parse_ds_string(text).unwrap();
+        let discrete_model = DiscreteModel::build("work", &model).unwrap();
+        let mode = CompilerMode::MultiThreaded(None);
+        let options = CompilerOptions {
+            mode,
+            ..Default::default()
+        };
+        let compiler =
+            Compiler::<M, T>::from_discrete_model(&discrete_model, options, Some(text)).unwrap();
+        let mut work = 0;
+        unsafe { (compiler.jit_functions.get_rhs_work)(&mut work) };
+        assert_eq!(work as usize, discrete_model.rhs_work());
+        assert_eq!(
+            compiler.lanes_per_task,
+            mode.lanes_per_task(discrete_model.rhs_work())
+        );
+    }
 
     /// Batched calls, with per-lane inputs and `nk = 2` directions per batch lane, give the same
     /// results as one call per lane.
@@ -1814,6 +1915,8 @@ mod tests {
         for mode in [
             CompilerMode::SingleThreaded,
             CompilerMode::MultiThreaded(Some(2)),
+            // a pool larger than the 3 threads that split a lane
+            CompilerMode::MultiThreaded(Some(8)),
         ] {
             let options = CompilerOptions {
                 mode,

@@ -11,7 +11,7 @@ use cudarc::nvrtc::Ptx;
 
 use super::compiler::CompilerOptions;
 use super::lanes::{ArgShape, Lanes};
-use super::llvm::codegen::LlvmModule;
+use super::llvm::codegen::{is_unthreaded, LlvmModule, KERNEL_FUNCTIONS};
 use super::scalar::Scalar;
 use crate::discretise::DiscreteModel;
 use crate::parser::parse_ds_string;
@@ -41,14 +41,19 @@ impl<T> DeviceSlice<T> {
 enum KernelArg<T> {
     Real(T),
     Int(u32),
-    Slice {
-        slice: DeviceSlice<T>,
-        lane_len: usize,
-        mutable: bool,
-        name: &'static str,
-    },
+    Slice(sys::CUdeviceptr, ArgShape),
     /// A pointer arg that the function does not read.
     Null,
+}
+
+impl<T> KernelArg<T> {
+    /// Marks a slice arg as written by the call.
+    fn mutable(mut self) -> Self {
+        if let KernelArg::Slice(_, shape) = &mut self {
+            shape.mutable = true;
+        }
+        self
+    }
 }
 
 /// A model compiled for a CUDA device. The functions have the args of the [crate::Compiler]
@@ -91,7 +96,7 @@ impl<T: Scalar> CudaCompiler<T> {
         let arch = format!("sm_{major}{minor}");
         let ptx = LlvmModule::to_ptx(model, options, T::as_real_type(), &arch, code)?;
         let module = ctx.load_module(Ptx::from_src(ptx.ptx))?;
-        let kernels = super::llvm::codegen::KERNEL_FUNCTIONS
+        let kernels = KERNEL_FUNCTIONS
             .iter()
             .filter_map(|name| {
                 let kernel = module.load_function(&format!("{name}_kernel")).ok()?;
@@ -156,44 +161,28 @@ impl<T: Scalar> CudaCompiler<T> {
     }
 
     fn slice(&self, s: DeviceSlice<T>, lane_len: usize, name: &'static str) -> KernelArg<T> {
-        KernelArg::Slice {
-            slice: s,
+        let shape = ArgShape {
+            len: s.len,
             lane_len,
             mutable: false,
             name,
-        }
-    }
-    fn slice_mut(&self, s: DeviceSlice<T>, lane_len: usize, name: &'static str) -> KernelArg<T> {
-        KernelArg::Slice {
-            slice: s,
-            lane_len,
-            mutable: true,
-            name,
-        }
+        };
+        KernelArg::Slice(s.ptr, shape)
     }
     fn state(&self, s: DeviceSlice<T>, name: &'static str) -> KernelArg<T> {
         self.slice(s, self.dims.0, name)
     }
-    fn state_mut(&self, s: DeviceSlice<T>, name: &'static str) -> KernelArg<T> {
-        self.slice_mut(s, self.dims.0, name)
-    }
     fn data(&self, s: DeviceSlice<T>, name: &'static str) -> KernelArg<T> {
         self.slice(s, self.dims.3, name)
-    }
-    fn data_mut(&self, s: DeviceSlice<T>, name: &'static str) -> KernelArg<T> {
-        self.slice_mut(s, self.dims.3, name)
     }
     fn inputs(&self, s: DeviceSlice<T>, name: &'static str) -> KernelArg<T> {
         self.slice(s, self.dims.1, name)
     }
-    fn inputs_mut(&self, s: DeviceSlice<T>, name: &'static str) -> KernelArg<T> {
-        self.slice_mut(s, self.dims.1, name)
+    fn out(&self, s: DeviceSlice<T>, name: &'static str) -> KernelArg<T> {
+        self.slice(s, self.dims.2, name)
     }
-    fn out_mut(&self, s: DeviceSlice<T>, name: &'static str) -> KernelArg<T> {
-        self.slice_mut(s, self.dims.2, name)
-    }
-    fn stop_mut(&self, s: DeviceSlice<T>, name: &'static str) -> KernelArg<T> {
-        self.slice_mut(s, self.dims.4, name)
+    fn stop(&self, s: DeviceSlice<T>, name: &'static str) -> KernelArg<T> {
+        self.slice(s, self.dims.4, name)
     }
 
     /// Enqueues `<name>_kernel` with `args`, over the lanes of the call.
@@ -202,30 +191,15 @@ impl<T: Scalar> CudaCompiler<T> {
             .kernels
             .get(name)
             .unwrap_or_else(|| panic!("model has no {name} function"));
-        let shapes: Vec<ArgShape> = args
-            .iter()
-            .filter_map(|a| match a {
-                KernelArg::Slice {
-                    slice,
-                    lane_len,
-                    mutable,
-                    name,
-                } => Some(ArgShape {
-                    len: slice.len,
-                    lane_len: *lane_len,
-                    mutable: *mutable,
-                    name,
-                }),
-                _ => None,
-            })
-            .collect();
-        let shapes: [ArgShape; N] = std::array::from_fn(|i| {
-            shapes.get(i).copied().unwrap_or(ArgShape {
+        // scalar args get an unbatched shape, so shape `i` is that of arg `i`
+        let shapes = args.each_ref().map(|a| match a {
+            KernelArg::Slice(_, shape) => *shape,
+            _ => ArgShape {
                 len: 0,
                 lane_len: 0,
                 mutable: false,
                 name: "",
-            })
+            },
         });
         let lanes = Lanes::new(&shapes);
         let nlanes = lanes.nlanes();
@@ -238,8 +212,7 @@ impl<T: Scalar> CudaCompiler<T> {
                 );
             }
         }
-        let unthreaded = name.starts_with("set_inputs") || name == "get_inputs";
-        let tpl = if unthreaded {
+        let tpl = if is_unthreaded(name) {
             1
         } else {
             self.threads_per_lane()
@@ -248,18 +221,12 @@ impl<T: Scalar> CudaCompiler<T> {
 
         // one 8-byte slot per kernel parameter, holding its value
         let mut slots: Vec<u64> = vec![nlanes as u64, tpl as u64];
-        let mut shape_index = 0;
-        for arg in &args {
+        for (i, arg) in args.iter().enumerate() {
             match arg {
                 KernelArg::Real(v) => slots.push(to_slot(*v)),
                 KernelArg::Int(v) => slots.push(*v as u64),
-                KernelArg::Slice {
-                    slice, lane_len, ..
-                } => {
-                    slots.push(slice.ptr);
-                    slots.push(lanes.arg_lanes(shape_index) as u64);
-                    slots.push(*lane_len as u64);
-                    shape_index += 1;
+                KernelArg::Slice(ptr, shape) => {
+                    slots.extend([*ptr, lanes.arg_lanes(i) as u64, shape.lane_len as u64]);
                 }
                 KernelArg::Null => slots.extend([0, 0, 0]),
             }
@@ -288,7 +255,10 @@ impl<T: Scalar> CudaCompiler<T> {
     }
 
     pub fn set_u0(&self, yy: DeviceSlice<T>, data: DeviceSlice<T>, stream: sys::CUstream) {
-        let args = [self.state_mut(yy, "yy"), self.data_mut(data, "data")];
+        let args = [
+            self.state(yy, "yy").mutable(),
+            self.data(data, "data").mutable(),
+        ];
         self.launch("set_u0", args, stream);
     }
 
@@ -303,8 +273,8 @@ impl<T: Scalar> CudaCompiler<T> {
         let args = [
             KernelArg::Real(t),
             self.state(yy, "yy"),
-            self.data_mut(data, "data"),
-            self.state_mut(rr, "rr"),
+            self.data(data, "data").mutable(),
+            self.state(rr, "rr").mutable(),
         ];
         self.launch("rhs", args, stream);
     }
@@ -323,8 +293,8 @@ impl<T: Scalar> CudaCompiler<T> {
         let args = [
             KernelArg::Real(t),
             self.state(v, "v"),
-            self.data_mut(data, "data"),
-            self.state_mut(mv, "mv"),
+            self.data(data, "data").mutable(),
+            self.state(mv, "mv").mutable(),
         ];
         self.launch("mass", args, stream);
     }
@@ -340,8 +310,8 @@ impl<T: Scalar> CudaCompiler<T> {
         let args = [
             KernelArg::Real(t),
             self.state(yy, "yy"),
-            self.data_mut(data, "data"),
-            self.out_mut(out, "out"),
+            self.data(data, "data").mutable(),
+            self.out(out, "out").mutable(),
         ];
         self.launch("calc_out", args, stream);
     }
@@ -357,8 +327,8 @@ impl<T: Scalar> CudaCompiler<T> {
         let args = [
             KernelArg::Real(t),
             self.state(yy, "yy"),
-            self.data_mut(data, "data"),
-            self.stop_mut(stop, "stop"),
+            self.data(data, "data").mutable(),
+            self.stop(stop, "stop").mutable(),
         ];
         self.launch("calc_stop", args, stream);
     }
@@ -377,8 +347,8 @@ impl<T: Scalar> CudaCompiler<T> {
         let args = [
             KernelArg::Real(t),
             self.state(yy, "yy"),
-            self.data_mut(data, "data"),
-            self.state_mut(reset, "reset"),
+            self.data(data, "data").mutable(),
+            self.state(reset, "reset").mutable(),
         ];
         self.launch("reset", args, stream);
     }
@@ -392,14 +362,17 @@ impl<T: Scalar> CudaCompiler<T> {
     ) {
         let args = [
             self.inputs(inputs, "inputs"),
-            self.data_mut(data, "data"),
+            self.data(data, "data").mutable(),
             KernelArg::Int(model_index),
         ];
         self.launch("set_inputs", args, stream);
     }
 
     pub fn get_inputs(&self, inputs: DeviceSlice<T>, data: DeviceSlice<T>, stream: sys::CUstream) {
-        let args = [self.inputs_mut(inputs, "inputs"), self.data(data, "data")];
+        let args = [
+            self.inputs(inputs, "inputs").mutable(),
+            self.data(data, "data"),
+        ];
         self.launch("get_inputs", args, stream);
     }
 
@@ -416,7 +389,7 @@ impl<T: Scalar> CudaCompiler<T> {
             self.inputs(inputs, "inputs"),
             self.inputs(dinputs, "dinputs"),
             self.data(data, "data"),
-            self.data_mut(ddata, "ddata"),
+            self.data(ddata, "ddata").mutable(),
             KernelArg::Int(model_index),
         ];
         self.launch("set_inputs_grad", args, stream);
@@ -433,64 +406,12 @@ impl<T: Scalar> CudaCompiler<T> {
     ) {
         let args = [
             self.inputs(inputs, "inputs"),
-            self.inputs_mut(dinputs, "dinputs"),
+            self.inputs(dinputs, "dinputs").mutable(),
             self.data(data, "data"),
-            self.data_mut(ddata, "ddata"),
+            self.data(ddata, "ddata").mutable(),
             KernelArg::Int(model_index),
         ];
         self.launch("set_inputs_rgrad", args, stream);
-    }
-
-    /// `set_u0_grad`, `set_u0_rgrad` and `set_u0_sgrad`: `(yy, dyy, data, ddata)`.
-    fn set_u0_derivative(
-        &self,
-        name: &str,
-        yy: DeviceSlice<T>,
-        dyy: DeviceSlice<T>,
-        data: DeviceSlice<T>,
-        ddata: DeviceSlice<T>,
-        stream: sys::CUstream,
-    ) {
-        let args = [
-            self.state(yy, "yy"),
-            self.state_mut(dyy, "dyy"),
-            self.data_mut(data, "data"),
-            self.data_mut(ddata, "ddata"),
-        ];
-        self.launch(name, args, stream);
-    }
-
-    pub fn set_u0_grad(
-        &self,
-        yy: DeviceSlice<T>,
-        dyy: DeviceSlice<T>,
-        data: DeviceSlice<T>,
-        ddata: DeviceSlice<T>,
-        stream: sys::CUstream,
-    ) {
-        self.set_u0_derivative("set_u0_grad", yy, dyy, data, ddata, stream);
-    }
-
-    pub fn set_u0_rgrad(
-        &self,
-        yy: DeviceSlice<T>,
-        dyy: DeviceSlice<T>,
-        data: DeviceSlice<T>,
-        ddata: DeviceSlice<T>,
-        stream: sys::CUstream,
-    ) {
-        self.set_u0_derivative("set_u0_rgrad", yy, dyy, data, ddata, stream);
-    }
-
-    pub fn set_u0_sgrad(
-        &self,
-        yy: DeviceSlice<T>,
-        dyy: DeviceSlice<T>,
-        data: DeviceSlice<T>,
-        ddata: DeviceSlice<T>,
-        stream: sys::CUstream,
-    ) {
-        self.set_u0_derivative("set_u0_sgrad", yy, dyy, data, ddata, stream);
     }
 
     /// The forward (`dyy` read) and reverse (`dyy` written) derivatives in the state:
@@ -514,7 +435,7 @@ impl<T: Scalar> CudaCompiler<T> {
             return;
         }
         let dyy = if reverse {
-            self.state_mut(dyy, "dyy")
+            self.state(dyy, "dyy").mutable()
         } else {
             self.state(dyy, "dyy")
         };
@@ -522,10 +443,10 @@ impl<T: Scalar> CudaCompiler<T> {
             KernelArg::Real(t),
             self.state(yy, "yy"),
             dyy,
-            self.data_mut(data, "data"),
-            self.data_mut(ddata, "ddata"),
+            self.data(data, "data").mutable(),
+            self.data(ddata, "ddata").mutable(),
             self.slice(res, res_len, "res"),
-            self.slice_mut(dres, res_len, "dres"),
+            self.slice(dres, res_len, "dres").mutable(),
         ];
         self.launch(name, args, stream);
     }
@@ -550,10 +471,10 @@ impl<T: Scalar> CudaCompiler<T> {
         let args = [
             KernelArg::Real(t),
             self.state(yy, "yy"),
-            self.data_mut(data, "data"),
-            self.data_mut(ddata, "ddata"),
+            self.data(data, "data").mutable(),
+            self.data(ddata, "ddata").mutable(),
             self.slice(res, res_len, "res"),
-            self.slice_mut(dres, res_len, "dres"),
+            self.slice(dres, res_len, "dres").mutable(),
         ];
         self.launch(name, args, stream);
     }
@@ -576,11 +497,11 @@ impl<T: Scalar> CudaCompiler<T> {
         let args = [
             KernelArg::Real(t),
             self.state(v, "v"),
-            self.state_mut(dv, "dv"),
-            self.data_mut(data, "data"),
-            self.data_mut(ddata, "ddata"),
+            self.state(dv, "dv").mutable(),
+            self.data(data, "data").mutable(),
+            self.data(ddata, "ddata").mutable(),
             KernelArg::Null,
-            self.state_mut(dmv, "dmv"),
+            self.state(dmv, "dmv").mutable(),
         ];
         self.launch("mass_rgrad", args, stream);
     }
@@ -589,12 +510,31 @@ impl<T: Scalar> CudaCompiler<T> {
 /// The `*_grad`, `*_rgrad`, `*_sgrad` and `*_srgrad` functions of `rhs`, `calc_out`, `calc_stop`
 /// and `reset`, with the args of the [crate::Compiler] functions.
 macro_rules! derivatives {
-    ($($fn_name:ident, $kernel:literal, $kind:ident, $len:expr;)*) => {
+    ($($fn_name:ident, $kind:ident $(, $dim:tt)?;)*) => {
         impl<T: Scalar> CudaCompiler<T> {
-            $(derivatives!(@one $fn_name, $kernel, $kind, $len);)*
+            $(derivatives!(@one $fn_name, $kind $(, $dim)?);)*
         }
     };
-    (@one $fn_name:ident, $kernel:literal, state, $len:expr) => {
+    (@one $fn_name:ident, set_u0) => {
+        /// `(yy, dyy, data, ddata)`
+        pub fn $fn_name(
+            &self,
+            yy: DeviceSlice<T>,
+            dyy: DeviceSlice<T>,
+            data: DeviceSlice<T>,
+            ddata: DeviceSlice<T>,
+            stream: sys::CUstream,
+        ) {
+            let args = [
+                self.state(yy, "yy"),
+                self.state(dyy, "dyy").mutable(),
+                self.data(data, "data").mutable(),
+                self.data(ddata, "ddata").mutable(),
+            ];
+            self.launch(stringify!($fn_name), args, stream);
+        }
+    };
+    (@one $fn_name:ident, state, $dim:tt) => {
         #[allow(clippy::too_many_arguments)]
         pub fn $fn_name(
             &self,
@@ -607,12 +547,12 @@ macro_rules! derivatives {
             dres: DeviceSlice<T>,
             stream: sys::CUstream,
         ) {
-            let reverse = $kernel.ends_with("_rgrad");
-            let len = $len(self);
-            self.state_derivative($kernel, reverse, len, t, yy, dyy, data, ddata, res, dres, stream);
+            let name = stringify!($fn_name);
+            let len = self.dims.$dim;
+            self.state_derivative(name, name.ends_with("_rgrad"), len, t, yy, dyy, data, ddata, res, dres, stream);
         }
     };
-    (@one $fn_name:ident, $kernel:literal, sens, $len:expr) => {
+    (@one $fn_name:ident, sens, $dim:tt) => {
         #[allow(clippy::too_many_arguments)]
         pub fn $fn_name(
             &self,
@@ -624,39 +564,32 @@ macro_rules! derivatives {
             dres: DeviceSlice<T>,
             stream: sys::CUstream,
         ) {
-            let len = $len(self);
-            self.sens_derivative($kernel, len, t, yy, data, ddata, res, dres, stream);
+            let len = self.dims.$dim;
+            self.sens_derivative(stringify!($fn_name), len, t, yy, data, ddata, res, dres, stream);
         }
     };
 }
 
-fn n_states<T: Scalar>(c: &CudaCompiler<T>) -> usize {
-    c.dims.0
-}
-fn n_out<T: Scalar>(c: &CudaCompiler<T>) -> usize {
-    c.dims.2
-}
-fn n_stop<T: Scalar>(c: &CudaCompiler<T>) -> usize {
-    c.dims.4
-}
-
 derivatives! {
-    rhs_grad, "rhs_grad", state, n_states;
-    rhs_rgrad, "rhs_rgrad", state, n_states;
-    rhs_sgrad, "rhs_sgrad", sens, n_states;
-    rhs_srgrad, "rhs_srgrad", sens, n_states;
-    calc_out_grad, "calc_out_grad", state, n_out;
-    calc_out_rgrad, "calc_out_rgrad", state, n_out;
-    calc_out_sgrad, "calc_out_sgrad", sens, n_out;
-    calc_out_srgrad, "calc_out_srgrad", sens, n_out;
-    calc_stop_grad, "calc_stop_grad", state, n_stop;
-    calc_stop_rgrad, "calc_stop_rgrad", state, n_stop;
-    calc_stop_sgrad, "calc_stop_sgrad", sens, n_stop;
-    calc_stop_srgrad, "calc_stop_srgrad", sens, n_stop;
-    reset_grad, "reset_grad", state, n_states;
-    reset_rgrad, "reset_rgrad", state, n_states;
-    reset_sgrad, "reset_sgrad", sens, n_states;
-    reset_srgrad, "reset_srgrad", sens, n_states;
+    set_u0_grad, set_u0;
+    set_u0_rgrad, set_u0;
+    set_u0_sgrad, set_u0;
+    rhs_grad, state, 0;
+    rhs_rgrad, state, 0;
+    rhs_sgrad, sens, 0;
+    rhs_srgrad, sens, 0;
+    calc_out_grad, state, 2;
+    calc_out_rgrad, state, 2;
+    calc_out_sgrad, sens, 2;
+    calc_out_srgrad, sens, 2;
+    calc_stop_grad, state, 4;
+    calc_stop_rgrad, state, 4;
+    calc_stop_sgrad, sens, 4;
+    calc_stop_srgrad, sens, 4;
+    reset_grad, state, 0;
+    reset_rgrad, state, 0;
+    reset_sgrad, sens, 0;
+    reset_srgrad, sens, 0;
 }
 
 /// The bits of `v` in the low bytes of a slot.

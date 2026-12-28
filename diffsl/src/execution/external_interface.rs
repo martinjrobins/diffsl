@@ -34,6 +34,7 @@ macro_rules! for_each_external_symbol {
             "calc_stop_srgrad" => calc_stop_srgrad,
             "set_id" => set_id,
             "get_dims" => get_dims,
+            "get_rhs_work" => get_rhs_work,
             "set_inputs" => set_inputs,
             "get_inputs" => get_inputs,
             "set_inputs_grad" => set_inputs_grad,
@@ -100,6 +101,7 @@ macro_rules! insert_external_symbols {
         );
         $symbols.insert("set_id".to_string(), sym::set_id as *const u8);
         $symbols.insert("get_dims".to_string(), sym::get_dims as *const u8);
+        $symbols.insert("get_rhs_work".to_string(), sym::get_rhs_work as *const u8);
         $symbols.insert("set_inputs".to_string(), sym::set_inputs as *const u8);
         $symbols.insert("get_inputs".to_string(), sym::get_inputs as *const u8);
         $symbols.insert(
@@ -154,6 +156,7 @@ pub(crate) const REQUIRED_EXTERNAL_SYMBOL_NAMES: &[&str] = &[
     "calc_stop_srgrad",
     "set_id",
     "get_dims",
+    "get_rhs_work",
     "set_inputs",
     "get_inputs",
     "set_inputs_grad",

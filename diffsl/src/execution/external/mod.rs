@@ -304,6 +304,8 @@ macro_rules! define_symbol_module {
                     has_mass: *mut UIntType,
                     has_reset: *mut UIntType,
                 );
+                #[link_name = "get_rhs_work"]
+                pub fn get_rhs_work(work: *mut UIntType);
                 #[link_name = "set_inputs"]
                 pub fn set_inputs(inputs: *const $ty, data: *mut $ty, model_index: UIntType);
                 #[link_name = "get_inputs"]

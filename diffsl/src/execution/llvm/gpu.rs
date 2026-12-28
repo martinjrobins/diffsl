@@ -50,7 +50,7 @@ pub(crate) const KERNEL_FUNCTIONS: &[&str] = &[
 ];
 
 /// Functions with no `(thread_id, thread_dim)` args, run by one thread per lane.
-fn is_unthreaded(name: &str) -> bool {
+pub(crate) fn is_unthreaded(name: &str) -> bool {
     name.starts_with("set_inputs") || name == "get_inputs"
 }
 

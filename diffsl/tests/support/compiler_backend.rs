@@ -29,6 +29,7 @@ macro_rules! backend {
             fn get_tensor_data_mut<'a>(&self, name: &str, data: &'a mut [T])
                 -> Option<&'a mut [T]>;
             fn get_constants_data(&self, name: &str) -> Option<&[T]>;
+            #[allow(dead_code)]
             fn number_of_stop(&self) -> usize {
                 self.get_dims().4
             }

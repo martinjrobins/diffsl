@@ -1,0 +1,3 @@
+[workspace]
+# Check the API with the default features only: the llvm features need LLVM installed
+semver_check_features = [["default"]]

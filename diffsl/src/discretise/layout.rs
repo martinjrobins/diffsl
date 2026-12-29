@@ -1252,22 +1252,17 @@ impl Layout {
         // sort the indices in standard ordering
         indices.sort_by(Self::cmp_index);
 
-        // for each broadcast axis, the positions of the nonzeros on each line along this axis. The
-        // key is the position in `shape` of the start of the line
-        let lines = nonzeros.map(|nonzeros| {
-            broadcast_axes
-                .iter()
-                .map(|&axis| {
-                    let stride: usize = shape.iter().skip(axis + 1).product();
-                    let mut lines: HashMap<usize, Vec<i64>> = HashMap::new();
-                    for index in nonzeros {
-                        let j = index[axis];
-                        let start = Self::ravel_index(index, shape) - j as usize * stride;
-                        lines.entry(start).or_default().push(j);
-                    }
-                    lines
-                })
-                .collect::<Vec<_>>()
+        // the nonzeros that each index broadcasts to, the key has zeros at the broadcast axes
+        let broadcast_nonzeros = nonzeros.map(|nonzeros| {
+            let mut map: HashMap<Index, Vec<Index>> = HashMap::new();
+            for index in nonzeros {
+                let mut base_idx = index.clone();
+                for &axis in &broadcast_axes {
+                    base_idx[axis] = 0;
+                }
+                map.entry(base_idx).or_default().push(index.clone());
+            }
+            map
         });
 
         // any layout needs to adjust its dependencies due to broadcasting
@@ -1279,25 +1274,21 @@ impl Layout {
                     base_idx[i] = *v;
                 }
             }
-            if let Some(lines) = &lines {
-                let start = Self::ravel_index(&base_idx, shape);
-                let mut new_indices = Vec::new();
-                for (lines, &axis) in zip(lines, &broadcast_axes) {
-                    for &j in lines.get(&start).into_iter().flatten() {
-                        let mut new_bi = base_idx.clone();
-                        new_bi[axis] = j;
-                        new_indices.push(new_bi);
-                    }
-                }
-                return new_indices;
+            if let Some(map) = &broadcast_nonzeros {
+                return map.get(&base_idx).cloned().unwrap_or_default();
             }
-            let mut new_broadcast_indices = vec![base_idx.clone()];
-            for &axis in broadcast_axes.iter() {
-                for j in 0..shape[axis] {
-                    let mut new_bi = base_idx.clone();
-                    new_bi[axis] = i64::try_from(j).unwrap();
-                    new_broadcast_indices.push(new_bi);
-                }
+            let mut new_broadcast_indices = vec![base_idx];
+            for &axis in &broadcast_axes {
+                new_broadcast_indices = new_broadcast_indices
+                    .iter()
+                    .flat_map(|index| {
+                        (0..shape[axis]).map(move |j| {
+                            let mut new_bi = index.clone();
+                            new_bi[axis] = j as i64;
+                            new_bi
+                        })
+                    })
+                    .collect();
             }
             new_broadcast_indices
         });

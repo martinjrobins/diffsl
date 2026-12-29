@@ -2017,6 +2017,23 @@ mod tests {
         tsi_expr: "a_i { y = u_i[0], z = u_i[1] } b_i { r = p_i[0], k = p_i[1] } F_i { (r * y) * (1 - y / k), (2 * y) - z }" expect vec![(0,0), (1,0), (1,1)] ; vec![(0,0), (0,1)],
     }
 
+    // a broadcast of a scalar to a matrix, `s` depends on state 0 and `q` on input 1. Each row of the
+    // matrix with a nonzero depends on both
+    tensor_state_input_dep_test! {
+        tsi_scalar_mul_diag: "s { u_i[0] } q { p_i[1] } c_i { 1, 2 } A_ij { (0..2, 0..2): 1 } B_ij { s * q * A_ij } F_i { B_ij * c_j }" expect vec![(0,0), (1,0)] ; vec![(0,1), (1,1)],
+        tsi_scalar_mul_diag2: "s { u_i[0] } q { p_i[1] } c_i { 1, 2 } A_ij { (0..2, 0..2): 1 } F_i { s * q * A_ij * c_j }" expect vec![(0,0), (1,0)] ; vec![(0,1), (1,1)],
+        tsi_scalar_mul_diag3: "s { u_i[0] } q { p_i[1] } c_i { 1, 2 } A_ij { (0..2, 0..2): 1 } F_i { (A_ij * s * q) * u_j }" expect vec![(0,0), (1,0), (1,1)] ; vec![(0,1), (1,1)],
+        tsi_scalar_div_diag: "s { u_i[0] } q { p_i[1] } c_i { 1, 2 } A_ij { (0..2, 0..2): 1 } F_i { A_ij / s / q * c_j }" expect vec![(0,0), (1,0)] ; vec![(0,1), (1,1)],
+        tsi_scalar_mul_sparse: "s { u_i[0] } q { p_i[1] } c_i { 1, 2 } A_ij { (0, 0): 1, (0, 1): 1, (1, 1): 1 } B_ij { s * q * A_ij } F_i { B_ij * c_j }" expect vec![(0,0), (1,0)] ; vec![(0,1), (1,1)],
+        tsi_scalar_mul_sparse2: "s { u_i[0] } q { p_i[1] } c_i { 1, 2 } A_ij { (0, 0): 1, (0, 1): 1, (1, 1): 1 } F_i { s * q * A_ij * u_j }" expect vec![(0,0), (0,1), (1,0), (1,1)] ; vec![(0,1), (1,1)],
+        tsi_scalar_mul_sparse_zero_col: "s { u_i[0] } q { p_i[1] } c_i { 1, 2 } A_ij { (0, 1): 1, (1, 1): 1 } F_i { s * q * A_ij * c_j }" expect vec![(0,0), (1,0)] ; vec![(0,1), (1,1)],
+        tsi_scalar_mul_sparse_zero_col2: "s { u_i[0] } q { p_i[1] } c_i { 1, 2 } A_ij { (0, 1): 1, (1, 1): 1 } F_i { s * q * A_ij * u_j }" expect vec![(0,0), (0,1), (1,0), (1,1)] ; vec![(0,1), (1,1)],
+        tsi_scalar_mul_sparse_zero_row: "s { u_i[0] } q { p_i[1] } c_i { 1, 2 } A_ij { (1, 1): 1 } z_i { (0:2): 0 } F_i { s * q * A_ij * c_j + z_i }" expect vec![(1,0)] ; vec![(1,1)],
+        tsi_scalar_add_dense_mul_diag: "s { u_i[0] } q { p_i[1] } c_i { 1, 2 } A_ij { (0..2, 0..2): 1 } D_ij { (0:2, 0:2): 1 } B_ij { s + q + D_ij } F_i { A_ij * B_ij * c_j }" expect vec![(0,0), (1,0)] ; vec![(0,1), (1,1)],
+        tsi_row_vec_mul_sparse: "c_i { 1, 2 } A_ij { (0, 0): 1, (0, 1): 1, (1, 1): 1 } F_i { u_i * p_i * A_ij * c_j }" expect vec![(0,0), (1,1)] ; vec![(0,0), (1,1)],
+        tsi_col_vec_mul_sparse: "c_i { 1, 2 } A_ij { (0, 0): 1, (0, 1): 1, (1, 1): 1 } F_i { u_j * p_j * A_ij * c_j }" expect vec![(0,0), (0,1), (1,1)] ; vec![(0,0), (0,1), (1,1)],
+    }
+
     #[test]
     fn test_stop() {
         let text_no_stop = "

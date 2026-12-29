@@ -2467,6 +2467,38 @@ mod tests {
     }
 
     #[test]
+    fn test_interp1d_table_dependencies() {
+        let text = "
+            in_i { (0:3): ys = 1, q = 0 }
+            xs_i { 0.0, 1.0, 2.0 }
+            u_i { a = 1, b = 2, c = 3 }
+            r { interp1d(xs_i, 2 * ys_i, q) }
+            F_i { r + interp1d(xs_i, u_i, u_i) }
+        ";
+        let model = parse_ds_string(text).unwrap();
+        let mut discrete = DiscreteModel::build("$name", &model).unwrap();
+        let all = |n: usize| (0..3).flat_map(move |i| (0..n).map(move |j| (i, j)));
+        let mut input_deps = discrete.take_rhs_input_deps();
+        input_deps.sort();
+        assert_eq!(input_deps, all(4).collect::<Vec<_>>());
+        let mut state_deps = discrete.take_rhs_state_deps();
+        state_deps.sort();
+        assert_eq!(state_deps, all(3).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn test_interp1d_one_point() {
+        let text = "
+            xs_i { (0:1): 1.0 }
+            u_i { z = 1 }
+            F_i { interp1d(xs_i, xs_i, 5.0) }
+        ";
+        let model = parse_ds_string(text).unwrap();
+        let err = DiscreteModel::build("$name", &model).unwrap_err();
+        assert!(err.has_error_contains("at least 2 elements"), "{err}");
+    }
+
+    #[test]
     fn test_interp1d_shape_mismatch() {
         let text = "
             xs_i { 0.0, 10.0, 20.0 }

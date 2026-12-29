@@ -48,8 +48,9 @@ r { piecewise(x, x * x, -x) }
 ### `interp1d(x_i, y_i, q)`
 
 The `interp1d` function performs 1D piecewise linear interpolation. `x_i` and `y_i`
-must be compile-time constant 1D dense tensors of equal length. The query point
-`q` can be a scalar or a tensor. Out-of-range queries are clamped to the
+must be 1D dense tensors of equal length, with at least 2 elements. `x_i` must be a
+compile-time constant, but `y_i` can also depend on the inputs, the time or the state.
+The query point `q` can be a scalar or a tensor. Out-of-range queries are clamped to the
 endpoints.
 
 `x_i` must be **strictly increasing**; an error is reported at compile time if
@@ -68,9 +69,27 @@ r { interp1d(xs_i, ys_i, 5.0) }     # => 3.0
 q_j { 0.0, 5.0, 10.0, 15.0, 20.0 }
 r_j { interp1d(xs_i, ys_i, q_j) }   # => [1.0, 3.0, 5.0, 10.0, 15.0]
 
-# the first two arguments may be any constant 1D dense expression
+# the first two arguments may be any 1D dense expression, the first must be constant
 r { interp1d(xs_i * 2.0, ys_i + 1.0, 5.0) }
 ```
+
+The values of `y_i` can be inputs of the model, for example to fit a time-varying
+parameter to data:
+
+```diffsl
+in_i { (0:3): ys = 1, scale = 1 }
+xs_i { 0.0, 10.0, 20.0 }
+u { y = 1 }
+F { -interp1d(xs_i, scale * ys_i, t) * y }
+```
+
+The expression for `y_i` is evaluated only at the two points on each side of `q`. If it is
+expensive but constant, put it in its own tensor so that it is calculated only once. The
+derivative with respect to `q` is zero if `q` is out of range.
+
+Each output element is assumed to depend on all of `y_i`, because the points that it
+uses can change with `q`. Thus the sparsity pattern of the sensitivities is dense in
+the columns of `y_i`.
 
 ## Pre-defined variables
 

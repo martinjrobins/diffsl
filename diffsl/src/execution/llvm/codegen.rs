@@ -1330,6 +1330,17 @@ impl<'ctx> CodeGen<'ctx> {
         } else {
             self.context.void_type().fn_type(arg_types, false)
         };
+        self.add_function_with_type(name, arg_names, arg_types, linkage, function_type)
+    }
+
+    fn add_function_with_type(
+        &mut self,
+        name: &str,
+        arg_names: &[&str],
+        arg_types: &[BasicMetadataTypeEnum<'ctx>],
+        linkage: Option<Linkage>,
+        function_type: FunctionType<'ctx>,
+    ) -> FunctionValue<'ctx> {
         let function = self.module.add_function(name, function_type, linkage);
         if let (Some(dibuilder), Some(compile_unit)) = (&self.dibuilder, &self.compile_unit) {
             let ditypes = arg_names
@@ -2336,7 +2347,7 @@ impl<'ctx> CodeGen<'ctx> {
                 self.builder.build_return(Some(&result)).ok();
                 Some(fn_val)
             }
-            "interp1d_impl" => self.compile_interp1d_impl(name).ok(),
+            "interp1d_index" => self.compile_interp1d_index(name).ok(),
             _ => None,
         }?;
 
@@ -2355,85 +2366,30 @@ impl<'ctx> CodeGen<'ctx> {
         Some(function)
     }
 
-    /// Compile a shared helper for piecewise-linear interpolation on arbitrary
-    /// (non-uniform) x/y data.  One caller per query point; takes the base
-    /// pointer into the constants array, the element offsets of x and y, the
-    /// number of entries, and the query value `q`.
-    ///
-    /// The generated function body performs a classic binary search:
-    ///
-    /// * Clamp `q` to `[x[0], x[n-1]]`.
-    /// * Loop block with `lo`/`hi` phis (initial `(0, n-1)`):
-    ///   mid = (lo + hi + 1) // 2
-    ///   if x[mid] <= q → lo = mid  else  hi = mid - 1
-    /// * Exit block: clamp index, load `x[k], x[k+1], y[k], y[k+1]`, blend.
-    ///
-    /// Enzyme can auto-diff through the generated branches and arithmetic.
-    fn compile_interp1d_impl(&mut self, name: &str) -> Result<FunctionValue<'ctx>> {
-        let ret_type = self.real_type;
-        let args_types = vec![
-            self.real_ptr_type.into(), // constants ptr
+    /// Compile a helper that finds the index `k` in `[0, n - 2]` such that
+    /// `x[k] <= q < x[k + 1]`, with a binary search. `q` must be in `[x[0], x[n - 1]]`.
+    fn compile_interp1d_index(&mut self, name: &str) -> Result<FunctionValue<'ctx>> {
+        let args_types = [
+            self.real_ptr_type.into(), // constants
             self.int_type.into(),      // x_off
-            self.int_type.into(),      // y_off
             self.int_type.into(),      // n
-            ret_type.into(),           // q
+            self.real_type.into(),     // q, clamped to the table
         ];
-        let fn_val = self.add_function(
+        let fn_val = self.add_function_with_type(
             name,
-            &["constants", "x_off", "y_off", "n", "q"],
+            &["constants", "x_off", "n", "q"],
             &args_types,
             None,
-            true,
+            self.int_type.fn_type(&args_types, false),
         );
-
         let entry = self.start_function(fn_val, None);
-        let constants_ptr = fn_val
-            .get_nth_param(0)
-            .ok_or_else(|| anyhow!("missing param 0"))?
-            .into_pointer_value();
-        let x_off = fn_val
-            .get_nth_param(1)
-            .ok_or_else(|| anyhow!("missing param 1"))?
-            .into_int_value();
-        let y_off = fn_val
-            .get_nth_param(2)
-            .ok_or_else(|| anyhow!("missing param 2"))?
-            .into_int_value();
-        let n_val = fn_val
-            .get_nth_param(3)
-            .ok_or_else(|| anyhow!("missing param 3"))?
-            .into_int_value();
-        let q = fn_val
-            .get_nth_param(4)
-            .ok_or_else(|| anyhow!("missing param 4"))?
-            .into_float_value();
-
-        // --- clamp q to [x[0], x[n-1]] ---
-        let x0_ptr = self.build_gep(self.real_type, constants_ptr, &[x_off], "x0_ptr")?;
-        let x0 = self
-            .build_load(self.real_type, x0_ptr, "x0")?
-            .into_float_value();
+        let constants_ptr = fn_val.get_nth_param(0).unwrap().into_pointer_value();
+        let x_off = fn_val.get_nth_param(1).unwrap().into_int_value();
+        let n_val = fn_val.get_nth_param(2).unwrap().into_int_value();
+        let q = fn_val.get_nth_param(3).unwrap().into_float_value();
         let one = self.int_type.const_int(1, false);
-        let nm1 = self.builder.build_int_sub(n_val, one, "nm1")?;
-        let xn_off = self.builder.build_int_add(x_off, nm1, "xn_off")?;
-        let xn_ptr = self.build_gep(self.real_type, constants_ptr, &[xn_off], "xn_ptr")?;
-        let xn = self
-            .build_load(self.real_type, xn_ptr, "xn")?
-            .into_float_value();
-        let q_lt_xn = self
-            .builder
-            .build_float_compare(FloatPredicate::OLT, q, xn, "q_lt_xn")?;
-        let q = self
-            .builder
-            .build_select(q_lt_xn, q, xn, "q_min")?
-            .into_float_value();
-        let q_gt_x0 = self
-            .builder
-            .build_float_compare(FloatPredicate::OGT, q, x0, "q_gt_x0")?;
-        let q = self
-            .builder
-            .build_select(q_gt_x0, q, x0, "q_max")?
-            .into_float_value();
+        let two = self.int_type.const_int(2, false);
+        let nm2 = self.builder.build_int_sub(n_val, two, "nm2")?;
 
         // --- binary search loop: while lo < hi ---
         let loop_block = self.context.append_basic_block(fn_val, "loop");
@@ -2444,11 +2400,8 @@ impl<'ctx> CodeGen<'ctx> {
         let lo = self.builder.build_phi(self.int_type, "lo")?;
         let hi = self.builder.build_phi(self.int_type, "hi")?;
         let zero = self.int_type.const_zero();
-        let nm2 = self
-            .builder
-            .build_int_sub(n_val, self.int_type.const_int(2, false), "nm2")?;
         lo.add_incoming(&[(&zero, entry)]);
-        hi.add_incoming(&[(&nm1, entry)]);
+        hi.add_incoming(&[(&nm2, entry)]);
 
         let lo_v = lo.as_basic_value().into_int_value();
         let hi_v = hi.as_basic_value().into_int_value();
@@ -2463,7 +2416,6 @@ impl<'ctx> CodeGen<'ctx> {
         self.builder.position_at_end(body_block);
         let sum = self.builder.build_int_add(lo_v, hi_v, "sum")?;
         let sum1 = self.builder.build_int_add(sum, one, "sum1")?;
-        let two = self.int_type.const_int(2, false);
         let mid = self.builder.build_int_unsigned_div(sum1, two, "mid")?;
         let x_mid_off = self.builder.build_int_add(x_off, mid, "x_mid_off")?;
         let x_mid_ptr = self.build_gep(self.real_type, constants_ptr, &[x_mid_off], "x_mid_ptr")?;
@@ -2488,48 +2440,8 @@ impl<'ctx> CodeGen<'ctx> {
         lo.add_incoming(&[(&new_lo, body_block)]);
         hi.add_incoming(&[(&new_hi, body_block)]);
 
-        // --- exit: clamp k, load bracket values, blend ---
         self.builder.position_at_end(exit_block);
-        let k_raw = lo.as_basic_value().into_int_value();
-        let k_gt = self
-            .builder
-            .build_int_compare(IntPredicate::SGT, k_raw, nm2, "k_gt")?;
-        let k = self
-            .builder
-            .build_select(k_gt, nm2, k_raw, "k")?
-            .into_int_value();
-        let kp1 = self.builder.build_int_add(k, one, "kp1")?;
-
-        let xk_off = self.builder.build_int_add(x_off, k, "xk_off")?;
-        let xk1_off = self.builder.build_int_add(x_off, kp1, "xk1_off")?;
-        let yk_off = self.builder.build_int_add(y_off, k, "yk_off")?;
-        let yk1_off = self.builder.build_int_add(y_off, kp1, "yk1_off")?;
-
-        let xk_ptr = self.build_gep(self.real_type, constants_ptr, &[xk_off], "xk_ptr")?;
-        let xk = self
-            .build_load(self.real_type, xk_ptr, "xk")?
-            .into_float_value();
-        let xk1_ptr = self.build_gep(self.real_type, constants_ptr, &[xk1_off], "xk1_ptr")?;
-        let xk1 = self
-            .build_load(self.real_type, xk1_ptr, "xk1")?
-            .into_float_value();
-        let yk_ptr = self.build_gep(self.real_type, constants_ptr, &[yk_off], "yk_ptr")?;
-        let yk = self
-            .build_load(self.real_type, yk_ptr, "yk")?
-            .into_float_value();
-        let yk1_ptr = self.build_gep(self.real_type, constants_ptr, &[yk1_off], "yk1_ptr")?;
-        let yk1 = self
-            .build_load(self.real_type, yk1_ptr, "yk1")?
-            .into_float_value();
-
-        let dx = self.builder.build_float_sub(xk1, xk, "dx")?;
-        let dq = self.builder.build_float_sub(q, xk, "dq")?;
-        let t = self.builder.build_float_div(dq, dx, "t")?;
-        let dy = self.builder.build_float_sub(yk1, yk, "dy")?;
-        let tdy = self.builder.build_float_mul(t, dy, "tdy")?;
-        let result = self.builder.build_float_add(yk, tdy, name)?;
-
-        self.builder.build_return(Some(&result)).ok();
+        self.builder.build_return(Some(&lo_v))?;
         Ok(fn_val)
     }
 
@@ -3635,137 +3547,100 @@ impl<'ctx> CodeGen<'ctx> {
         span: Option<StringSpan>,
     ) -> Result<FloatValue<'ctx>> {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        if call.is_tangent {
-            // tangent has doubled args: take original (x, y, q) at indices 0, 2, 4
-            std::hash::Hash::hash(&format!("{:?}", call.args[0]), &mut hasher);
-            std::hash::Hash::hash(&format!("{:?}", call.args[2]), &mut hasher);
-            std::hash::Hash::hash(&format!("{:?}", call.args[4]), &mut hasher);
-        } else {
-            std::hash::Hash::hash(&format!("{:?}", call.args[0]), &mut hasher);
-            std::hash::Hash::hash(&format!("{:?}", call.args[1]), &mut hasher);
-            std::hash::Hash::hash(&format!("{:?}", call.args[2]), &mut hasher);
-        }
+        std::hash::Hash::hash(&format!("{:?}", call.args[0]), &mut hasher);
+        std::hash::Hash::hash(&format!("{:?}", call.args[1]), &mut hasher);
+        std::hash::Hash::hash(&format!("{:?}", call.args[2]), &mut hasher);
         let hash_key = std::hash::Hasher::finish(&hasher);
         let info = self
             .layout
             .get_interp1d_info(span.as_ref(), hash_key)
             .ok_or_else(|| anyhow!("interp1d: no precomputed data for this call"))?;
 
-        let n = info.n;
-        let x_offset = info.x_offset;
-        let y_offset = info.y_offset;
-        let dx_opt = info.dx;
+        let (n, x_offset, dx) = (info.n, info.x_offset, info.dx);
+        let y_blk = info.y_blk.clone();
+        let x_first = self
+            .real_type
+            .const_float(self.layout.constants()[x_offset]);
+        let x_last = self
+            .real_type
+            .const_float(self.layout.constants()[x_offset + n - 1]);
 
         let q = self.jit_compile_expr(name, &call.args[2], index, elmt, expr_index)?;
+        let lt = self
+            .builder
+            .build_float_compare(FloatPredicate::OLT, q, x_last, "q_lt_last")?;
+        let q = self
+            .builder
+            .build_select(lt, q, x_last, "q_min")?
+            .into_float_value();
+        let gt = self
+            .builder
+            .build_float_compare(FloatPredicate::OGT, q, x_first, "q_gt_first")?;
+        let q = self
+            .builder
+            .build_select(gt, q, x_first, "q_max")?
+            .into_float_value();
 
-        if let Some(dx) = dx_opt {
-            // --- uniform path: O(1) per element ---
-            let constants_slice = self.layout.constants();
-            let x_first = self.real_type.const_float(constants_slice[x_offset]);
-            let x_last = self
-                .real_type
-                .const_float(constants_slice[x_offset + n - 1]);
-            let q_lt_last =
-                self.builder
-                    .build_float_compare(FloatPredicate::OLT, q, x_last, "q_lt_last")?;
-            let q = self
+        let one = self.int_type.const_int(1, false);
+        let (k, t) = if let Some(dx) = dx {
+            let dq = self.builder.build_float_sub(q, x_first, "dq")?;
+            let kf = self
                 .builder
-                .build_select(q_lt_last, q, x_last, "q_min")?
-                .into_float_value();
-            let q_gt_first =
-                self.builder
-                    .build_float_compare(FloatPredicate::OGT, q, x_first, "q_gt_first")?;
-            let q = self
-                .builder
-                .build_select(q_gt_first, q, x_first, "q_max")?
-                .into_float_value();
-
-            let dx_const = self.real_type.const_float(dx);
-            let q_minus_x0 = self.builder.build_float_sub(q, x_first, "dq")?;
-            let k_float = self.builder.build_float_div(q_minus_x0, dx_const, "kf")?;
+                .build_float_div(dq, self.real_type.const_float(dx), "kf")?;
             let k = self
                 .builder
-                .build_float_to_signed_int(k_float, self.int_type, "k")?;
-
-            let zero = self.int_type.const_zero();
+                .build_float_to_signed_int(kf, self.int_type, "k")?;
             let nm2 = self.int_type.const_int((n - 2) as u64, false);
-            let k_lt_0 = self
-                .builder
-                .build_int_compare(IntPredicate::SLT, k, zero, "k_lt_0")?;
-            let k = self
-                .builder
-                .build_select(k_lt_0, zero, k, "k_clamp_lo")?
-                .into_int_value();
             let k_gt = self
                 .builder
                 .build_int_compare(IntPredicate::SGT, k, nm2, "k_gt")?;
             let k = self
                 .builder
-                .build_select(k_gt, nm2, k, "k_clamp_hi")?
+                .build_select(k_gt, nm2, k, "k_clamp")?
                 .into_int_value();
-
-            let constants_ptr = if let Some(g) = self.globals.constants {
-                self.builder.build_pointer_cast(
-                    g.as_pointer_value(),
-                    self.real_ptr_type,
-                    "constants_ptr",
-                )?
-            } else {
-                return Err(anyhow!("constants global not available"));
-            };
-
-            let y_off = self.int_type.const_int(y_offset as u64, false);
-            let one = self.int_type.const_int(1, false);
-            let yk_off = self.builder.build_int_add(y_off, k, "yk_off")?;
-            let yk1_off = self.builder.build_int_add(yk_off, one, "yk1_off")?;
-
-            let yk_ptr = self.build_gep(self.real_type, constants_ptr, &[yk_off], "yk_ptr")?;
-            let yk = self
-                .build_load(self.real_type, yk_ptr, "yk")?
-                .into_float_value();
-            let yk1_ptr = self.build_gep(self.real_type, constants_ptr, &[yk1_off], "yk1_ptr")?;
-            let yk1 = self
-                .build_load(self.real_type, yk1_ptr, "yk1")?
-                .into_float_value();
-
-            let k_float2 = self
+            let kf2 = self
                 .builder
                 .build_signed_int_to_float(k, self.real_type, "kf2")?;
-            let t = self.builder.build_float_sub(k_float, k_float2, "t")?;
-            let dy = self.builder.build_float_sub(yk1, yk, "dy")?;
-            let tdy = self.builder.build_float_mul(t, dy, "tdy")?;
-            return Ok(self.builder.build_float_add(yk, tdy, "r")?);
-        }
-
-        // --- non-uniform path: call shared interp1d_impl helper ---
-        let function = self
-            .get_function("interp1d_impl")
-            .ok_or_else(|| anyhow!("interp1d_impl not compiled"))?;
-
-        let constants_ptr = if let Some(g) = self.globals.constants {
-            self.builder.build_pointer_cast(
-                g.as_pointer_value(),
-                self.real_ptr_type,
-                "constants_ptr",
-            )?
+            (k, self.builder.build_float_sub(kf, kf2, "t")?)
         } else {
-            return Err(anyhow!("constants global not available"));
+            let function = self
+                .get_function("interp1d_index")
+                .ok_or_else(|| anyhow!("interp1d_index not compiled"))?;
+            let ptr = *self.get_param("constants");
+            let x_off = self.int_type.const_int(x_offset as u64, false);
+            let n_val = self.int_type.const_int(n as u64, false);
+            let k = self
+                .builder
+                .build_call(
+                    function,
+                    &[ptr.into(), x_off.into(), n_val.into(), q.into()],
+                    "k",
+                )?
+                .try_as_basic_value()
+                .unwrap_basic()
+                .into_int_value();
+            let xk_off = self.builder.build_int_add(x_off, k, "xk_off")?;
+            let xk1_off = self.builder.build_int_add(xk_off, one, "xk1_off")?;
+            let xk_ptr = self.build_gep(self.real_type, ptr, &[xk_off], "xk_ptr")?;
+            let xk1_ptr = self.build_gep(self.real_type, ptr, &[xk1_off], "xk1_ptr")?;
+            let xk = self
+                .build_load(self.real_type, xk_ptr, "xk")?
+                .into_float_value();
+            let xk1 = self
+                .build_load(self.real_type, xk1_ptr, "xk1")?
+                .into_float_value();
+            let width = self.builder.build_float_sub(xk1, xk, "width")?;
+            let dq = self.builder.build_float_sub(q, xk, "dq")?;
+            (k, self.builder.build_float_div(dq, width, "t")?)
         };
+        let k1 = self.builder.build_int_add(k, one, "k1")?;
 
-        let args: Vec<BasicMetadataValueEnum> = vec![
-            constants_ptr.into(),
-            self.int_type.const_int(x_offset as u64, false).into(),
-            self.int_type.const_int(y_offset as u64, false).into(),
-            self.int_type.const_int(n as u64, false).into(),
-            q.into(),
-        ];
-        let ret = self
-            .builder
-            .build_call(function, &args, name)?
-            .try_as_basic_value()
-            .unwrap_basic()
-            .into_float_value();
-        Ok(ret)
+        // y is an expression over its own 1D index, so compile it at k and k + 1
+        let yk = self.jit_compile_expr(name, &call.args[1], &[k], &y_blk, k)?;
+        let yk1 = self.jit_compile_expr(name, &call.args[1], &[k1], &y_blk, k1)?;
+        let dy = self.builder.build_float_sub(yk1, yk, "dy")?;
+        let tdy = self.builder.build_float_mul(t, dy, "tdy")?;
+        Ok(self.builder.build_float_add(yk, tdy, "r")?)
     }
 
     fn jit_compile_piecewise(

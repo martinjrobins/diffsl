@@ -311,6 +311,8 @@ generate_tests!(test_reset_without_reset_tensor_is_noop);
 generate_tests!(test_interp1d_autodiff_input_uniform);
 generate_tests!(test_interp1d_autodiff_input_nonuniform);
 generate_tests!(test_interp1d_autodiff_state);
+generate_tests!(test_interp1d_autodiff_segments);
+generate_tests!(test_interp1d_debug);
 
 #[allow(clippy::too_many_arguments)]
 fn run_interp1d_autodiff<C: Backend<T>, T: Scalar + RelativeEq>(
@@ -355,7 +357,7 @@ fn run_interp1d_autodiff<C: Backend<T>, T: Scalar + RelativeEq>(
     let r_val = compiler.get_tensor_data("r", data.as_slice()).unwrap();
     assert_relative_eq!(r_val[0], T::from_f64(forward_val).unwrap());
 
-    if compiler.supports_reverse_autodiff() && check_forward_grad {
+    if check_forward_grad {
         let mut ddata = compiler.get_new_data();
         let dinputs = vec![T::one(); n_inputs];
         compiler.set_inputs_grad(
@@ -471,6 +473,23 @@ fn test_interp1d_autodiff_input_nonuniform<C: Backend<T>, T: Scalar + RelativeEq
     );
 }
 
+/// The helper functions of interp1d must have debug info if the model has
+#[allow(dead_code)]
+fn test_interp1d_debug<C: Backend<T>, T: Scalar + RelativeEq>() {
+    let text = "
+        xs_i { 0.0, 3.0, 20.0 }
+        u { y = 1 }
+        F { interp1d(xs_i, xs_i, y) }
+    ";
+    let model = parse_ds_string(text).unwrap();
+    let discrete_model = DiscreteModel::build("$name", &model).unwrap();
+    let options = CompilerOptions {
+        debug: true,
+        ..Default::default()
+    };
+    C::from_discrete_model(&discrete_model, options, Some(text)).unwrap();
+}
+
 #[allow(dead_code)]
 fn test_interp1d_autodiff_state<C: Backend<T>, T: Scalar + RelativeEq>() {
     run_interp1d_autodiff::<C, T>(
@@ -490,6 +509,32 @@ fn test_interp1d_autodiff_state<C: Backend<T>, T: Scalar + RelativeEq>() {
         true,
         false,
     );
+}
+
+/// The derivative with respect to the query, in each segment and out of range
+#[allow(dead_code)]
+fn test_interp1d_autodiff_segments<C: Backend<T>, T: Scalar + RelativeEq>() {
+    for (xs, p, value, gradient) in [
+        ("0.0, 10.0, 20.0", 15.0, 10.0, 1.0),
+        ("0.0, 10.0, 20.0", 100.0, 15.0, 0.0),
+        ("0.0, 10.0, 20.0", -5.0, 1.0, 0.0),
+        ("0.0, 10.0, 30.0", 20.0, 10.0, 0.5),
+        ("0.0, 10.0, 30.0", 100.0, 15.0, 0.0),
+        ("0.0, 10.0, 30.0", -5.0, 1.0, 0.0),
+    ] {
+        let text = format!(
+            "
+            in {{ p = 5 }}
+            xs_i {{ {xs} }}
+            ys_i {{ 1.0,  5.0, 15.0 }}
+            u_i {{ z = 1 }}
+            F_i {{ z }}
+            out {{ z }}
+            r {{ interp1d(xs_i, ys_i, p) }}
+            "
+        );
+        run_interp1d_autodiff::<C, T>(&text, p, 0.0, value, gradient, 0.0, true, true);
+    }
 }
 
 #[allow(dead_code)]
@@ -1753,6 +1798,37 @@ tensor_test! {
         q_j { 1.0, 7.0, 15.0 }
         r_j { interp1d(xs_i, ys_i, q_j) }
     " expect "r" vec![2.0, 14.0, 30.0],
+    interp1d_scaled_x: "
+        a { 2.0 }
+        xs_i { 0.0, 10.0, 20.0 }
+        ys_i { 1.0, 5.0, 15.0 }
+        r { interp1d(a * xs_i, a * ys_i, 10.0) }
+    " expect "r" vec![6.0],
+    interp1d_slices: "
+        a_i { 0.0, 10.0, 20.0, 1.0, 5.0, 15.0 }
+        r { interp1d(a_i[0:3], a_i[3:6], 15.0) }
+    " expect "r" vec![10.0],
+    interp1d_named_blocks: "
+        a_i { (0:3): xs = 1.0, (3:6): ys = 2.0 }
+        b_i { 0.0, 10.0, 20.0 }
+        r { interp1d(xs_i + b_i, ys_i + b_i, 6.0) }
+    " expect "r" vec![7.0],
+    interp1d_sparse_term_in_y: "
+        xs_i { 0.0, 10.0, 20.0 }
+        ys_i { 1.0, 5.0, 15.0 }
+        zs_i { (2): 10.0 }
+        r { interp1d(xs_i, ys_i + zs_i, 15.0) }
+    " expect "r" vec![15.0],
+    interp1d_nested_in_y: "
+        xs_i { 0.0, 10.0, 20.0 }
+        ys_i { 1.0, 5.0, 15.0 }
+        r { interp1d(xs_i, interp1d(xs_i, ys_i, xs_i + 5.0), 5.0) }
+    " expect "r" vec![6.5],
+    interp1d_time_y: "
+        xs_i { 0.0, 10.0, 20.0 }
+        ys_i { 1.0, 5.0, 15.0 }
+        r { interp1d(xs_i, ys_i + 2.0 * cos(t), 5.0) }
+    " expect "r" vec![5.0],
     interp1d_time: "
         xs_i { 0.0, 10.0, 20.0 }
         ys_i { 1.0,  5.0, 15.0 }
@@ -2649,6 +2725,33 @@ mod gradient_check {
         out_i { s_i[N] * s_i[N] }
     ";
 
+    // tables of interp1d that depend on the inputs, the time and the state, with uniform and
+    // non-uniform x, and queries in and out of range
+    pub const INTERP1D_TABLES: &str = "
+        in_i { a = 1, b = 3 }
+        u_i { (0:3): y = 1 }
+        xs_i { 0.0, 0.5, 2.0 }
+        zs_i { 0.0, 0.5, 1.0 }
+        r_i { a, a * b * b, exp(b) }
+        w_i { r_i * sin(t) + y_i }
+        F_i { interp1d(xs_i, b * r_i, y_i) + interp1d(zs_i, w_i * w_i, a) }
+        reset_i { interp1d(zs_i, y_i * y_i, y_i * b) }
+        stop_i { interp1d(xs_i, r_i * t, t) * y_i }
+        out_i { interp1d(zs_i, r_i, interp1d(xs_i, w_i, y_i)) }
+    ";
+    pub const INTERP1D_TABLES_U: [f64; 3] = [0.2, 0.7, -0.4];
+
+    // the table is a block of the input
+    pub const INTERP1D_INPUT_TABLE: &str = "
+        in_i { (0:2): ys = 1 }
+        u_i { y = 1 }
+        xs_i { 0.0, 1.0 }
+        F_i { interp1d(xs_i, ys_i, t) * y }
+        reset_i { interp1d(xs_i, ys_i * ys_i, y) }
+        stop_i { interp1d(xs_i, ys_i, y) - 2 }
+        out_i { interp1d(xs_i, y * ys_i, y) }
+    ";
+
     // the compiled code reads `r_i` back from data in a different loop
     pub fn loop_text(n: usize) -> String {
         format!(
@@ -3050,6 +3153,23 @@ mod first_order {
                 fn first_order_state_tensor() {
                     let mode = CompilerMode::SingleThreaded;
                     first_order_check::<$module>(STATE_TENSOR, &[0.7], &[0, 1], mode);
+                }
+
+                #[test]
+                fn first_order_interp1d_tables() {
+                    let mode = CompilerMode::SingleThreaded;
+                    let u = &INTERP1D_TABLES_U;
+                    first_order_check::<$module>(INTERP1D_TABLES, u, &[0], mode);
+                    first_order_check::<$module>(INTERP1D_INPUT_TABLE, &[0.7], &[0], mode);
+                }
+
+                #[cfg(feature = "rayon")]
+                #[test]
+                fn interp1d_tables_threaded() {
+                    let mode = CompilerMode::MultiThreaded(Some(2));
+                    let u = &INTERP1D_TABLES_U;
+                    threaded_primal_check::<$module>(INTERP1D_TABLES, u);
+                    first_order_check::<$module>(INTERP1D_TABLES, u, &[0], mode);
                 }
 
                 #[test]
@@ -3668,6 +3788,13 @@ mod second_order {
                         &[0],
                         $mode,
                     );
+                }
+
+                #[test]
+                fn second_order_interp1d_tables() {
+                    let (u, p) = (&INTERP1D_TABLES_U, &[0.8, 1.3]);
+                    second_order_check::<$backend>(INTERP1D_TABLES, u, p, &[0], $mode);
+                    second_order_check::<$backend>(INTERP1D_INPUT_TABLE, &[0.7], p, &[0], $mode);
                 }
 
                 #[test]

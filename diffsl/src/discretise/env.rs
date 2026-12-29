@@ -559,20 +559,15 @@ impl Env {
             return None;
         }
 
-        for (i, arg) in [&call.args[0], &call.args[1]].iter().enumerate() {
-            let deps = arg.get_dependents();
-            for name in &deps {
-                if self.get(name).is_none_or(|v| !v.is_constant()) {
-                    self.errs.push(ValidationError::new(
-                        format!(
-                            "interp1d argument {} depends on '{}' which is not compile-time constant",
-                            i + 1,
-                            name
-                        ),
-                        ast.span,
-                    ));
-                    return None;
-                }
+        for name in call.args[0].get_dependents() {
+            if self.get(name).is_none_or(|v| !v.is_constant()) {
+                self.errs.push(ValidationError::new(
+                    format!(
+                        "interp1d argument 1 depends on '{name}' which is not compile-time constant"
+                    ),
+                    ast.span,
+                ));
+                return None;
             }
         }
 
@@ -602,6 +597,13 @@ impl Env {
             ));
             return None;
         }
+        if x_layout.shape()[0] < 2 {
+            self.errs.push(ValidationError::new(
+                "interp1d first argument must have at least 2 elements".to_string(),
+                ast.span,
+            ));
+            return None;
+        }
         if !y_layout.is_dense() {
             self.errs.push(ValidationError::new(
                 "interp1d second argument must be a dense vector".to_string(),
@@ -623,6 +625,7 @@ impl Env {
 
         let mut q_layout = self.get_layout(&call.args[2], indices)?;
         q_layout.to_dense();
+        q_layout.add_table_deps(&y_layout);
         Some(q_layout)
     }
 

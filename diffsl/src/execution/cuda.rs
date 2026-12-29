@@ -167,6 +167,12 @@ impl<T: Scalar> CudaCompiler<T> {
         self.dims.6
     }
 
+    /// True if the module has the second-order derivative functions (compiled with
+    /// [CompilerOptions::second_order]).
+    pub fn supports_second_order_autodiff(&self) -> bool {
+        self.kernels.contains_key("rhs_grad_grad")
+    }
+
     fn slice(&self, s: DeviceSlice<T>, lane_len: usize, name: &'static str) -> KernelArg<T> {
         let shape = ArgShape {
             len: s.len,
@@ -611,6 +617,109 @@ derivatives! {
     reset_rgrad, state, 0;
     reset_sgrad, sens, 0;
     reset_srgrad, sens, 0;
+}
+
+/// The second-order functions, with the args of the [crate::Compiler] functions.
+macro_rules! second_derivatives {
+    ($($fn_name:ident, $kind:ident $(, $dim:tt)?;)*) => {
+        impl<T: Scalar> CudaCompiler<T> {
+            $(second_derivatives!(@one $fn_name, $kind $(, $dim)?);)*
+        }
+    };
+    (@one $fn_name:ident, set_u0) => {
+        #[allow(clippy::too_many_arguments)]
+        pub fn $fn_name(
+            &self,
+            yy: DeviceSlice<T>,
+            yy_t: DeviceSlice<T>,
+            dyy: DeviceSlice<T>,
+            dyy_t: DeviceSlice<T>,
+            data: DeviceSlice<T>,
+            data_t: DeviceSlice<T>,
+            ddata: DeviceSlice<T>,
+            ddata_t: DeviceSlice<T>,
+            stream: sys::CUstream,
+        ) {
+            let args = [
+                self.state(yy, "yy"),
+                self.state(yy_t, "yy_t").mutable(),
+                self.state(dyy, "dyy").mutable(),
+                self.state(dyy_t, "dyy_t").mutable(),
+                self.data(data, "data").mutable(),
+                self.data(data_t, "data_t").mutable(),
+                self.data(ddata, "ddata").mutable(),
+                self.data(ddata_t, "ddata_t").mutable(),
+            ];
+            self.launch(stringify!($fn_name), args, stream);
+        }
+    };
+    // `dyy` and `dyy_t` are read
+    (@one $fn_name:ident, forward, $dim:tt) => {
+        second_derivatives!(@result $fn_name, $dim, dyy, dyy_t);
+    };
+    // `dyy` and `dyy_t` are written
+    (@one $fn_name:ident, reverse, $dim:tt) => {
+        second_derivatives!(@result $fn_name, $dim, dyy mutable, dyy_t mutable);
+    };
+    (@one $fn_name:ident, sens, $dim:tt) => {
+        second_derivatives!(@result $fn_name, $dim,);
+    };
+    (@result $fn_name:ident, $dim:tt, $($dyy:ident $($mutable:ident)?),*) => {
+        #[allow(clippy::too_many_arguments)]
+        pub fn $fn_name(
+            &self,
+            t: T,
+            yy: DeviceSlice<T>,
+            yy_t: DeviceSlice<T>,
+            $($dyy: DeviceSlice<T>,)*
+            data: DeviceSlice<T>,
+            data_t: DeviceSlice<T>,
+            ddata: DeviceSlice<T>,
+            ddata_t: DeviceSlice<T>,
+            res: DeviceSlice<T>,
+            res_t: DeviceSlice<T>,
+            dres: DeviceSlice<T>,
+            dres_t: DeviceSlice<T>,
+            stream: sys::CUstream,
+        ) {
+            if dres.len == 0 {
+                return;
+            }
+            let len = self.dims.$dim;
+            let args = [
+                KernelArg::Real(t),
+                self.state(yy, "yy"),
+                self.state(yy_t, "yy_t"),
+                $(self.state($dyy, stringify!($dyy))$(.$mutable())?,)*
+                self.data(data, "data").mutable(),
+                self.data(data_t, "data_t").mutable(),
+                self.data(ddata, "ddata").mutable(),
+                self.data(ddata_t, "ddata_t").mutable(),
+                self.slice(res, len, "res"),
+                self.slice(res_t, len, "res_t").mutable(),
+                self.slice(dres, len, "dres").mutable(),
+                self.slice(dres_t, len, "dres_t").mutable(),
+            ];
+            self.launch(stringify!($fn_name), args, stream);
+        }
+    };
+}
+
+second_derivatives! {
+    set_u0_grad_grad, set_u0;
+    set_u0_rgrad_grad, set_u0;
+    rhs_grad_grad, forward, 0;
+    rhs_rgrad_grad, reverse, 0;
+    rhs_srgrad_grad, sens, 0;
+    calc_out_grad_grad, forward, 2;
+    calc_out_rgrad_grad, reverse, 2;
+    calc_out_srgrad_grad, sens, 2;
+    calc_stop_grad_grad, forward, 4;
+    calc_stop_rgrad_grad, reverse, 4;
+    calc_stop_srgrad_grad, sens, 4;
+    reset_grad_grad, forward, 0;
+    reset_rgrad_grad, reverse, 0;
+    reset_srgrad_grad, sens, 0;
 }
 
 /// The bits of `v` in the low bytes of a slot.

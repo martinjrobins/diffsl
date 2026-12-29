@@ -3519,6 +3519,112 @@ mod second_order {
         }
     }
 
+    /// Batched calls, with 2 directions for each of the 3 lanes of `yy` and `data`, give the same
+    /// results as one call per lane.
+    fn batched_check<C: Backend<f64>>(mode: CompilerMode) {
+        type Call<C> = fn(&C, [&[f64]; 6]) -> Vec<Vec<f64>>;
+        // args: yy, yy_t, seed (`dyy` or `drr`), data, data_t, ddata
+        fn forward<C: Backend<f64>>(
+            c: &C,
+            [yy, yy_t, dyy, data, data_t, ddata]: [&[f64]; 6],
+        ) -> Vec<Vec<f64>> {
+            let z = || vec![0.0; yy_t.len()];
+            let (mut data, mut data_t, mut ddata) =
+                (data.to_vec(), data_t.to_vec(), ddata.to_vec());
+            let mut ddata_t = vec![0.0; ddata.len()];
+            let (mut rr_t, mut drr, mut drr_t) = (z(), z(), z());
+            c.rhs_grad_grad(
+                T0,
+                yy,
+                yy_t,
+                dyy,
+                &z(),
+                &mut data,
+                &mut data_t,
+                &mut ddata,
+                &mut ddata_t,
+                &z(),
+                &mut rr_t,
+                &mut drr,
+                &mut drr_t,
+            );
+            vec![drr, drr_t]
+        }
+        fn reverse<C: Backend<f64>>(
+            c: &C,
+            [yy, yy_t, lam, data, data_t, _]: [&[f64]; 6],
+        ) -> Vec<Vec<f64>> {
+            let z = || vec![0.0; yy_t.len()];
+            let (mut data, mut data_t) = (data.to_vec(), data_t.to_vec());
+            let (mut ddata, mut ddata_t) = (vec![0.0; data_t.len()], vec![0.0; data_t.len()]);
+            let (mut dyy, mut dyy_t, mut rr_t, mut drr, mut drr_t) =
+                (z(), z(), z(), lam.to_vec(), z());
+            c.rhs_rgrad_grad(
+                T0,
+                yy,
+                yy_t,
+                &mut dyy,
+                &mut dyy_t,
+                &mut data,
+                &mut data_t,
+                &mut ddata,
+                &mut ddata_t,
+                &z(),
+                &mut rr_t,
+                &mut drr,
+                &mut drr_t,
+            );
+            let lanes = yy_t.len() / c.number_of_states();
+            let mut dp = vec![0.0; lanes * c.number_of_parameters()];
+            let mut dp_t = dp.clone();
+            c.get_inputs(&mut dp, &ddata);
+            c.get_inputs(&mut dp_t, &ddata_t);
+            vec![dyy, dyy_t, dp, dp_t]
+        }
+
+        let c = compile::<C>(&loop_text(20), true, mode).unwrap();
+        let (n, np, nd) = (c.number_of_states(), c.number_of_parameters(), c.data_len());
+        let (nb, nk) = (3, 2);
+        let l = nb * nk;
+        let seed = |p: &[f64], lanes: usize| {
+            let mut data = vec![0.0; nd * lanes];
+            c.set_inputs(p, &mut data, 0);
+            data
+        };
+        let yy = direction(n * nb, 0.4);
+        let (yy_t, dyy) = (direction(n * l, 1.3), direction(n * l, 2.1));
+        let data = seed(&direction(np * nb, 0.6), nb);
+        let data_t = seed(&direction(np * l, 0.7), l);
+        let ddata = seed(&direction(np * l, 1.9), l);
+
+        for (name, call) in [
+            ("forward", forward::<C> as Call<C>),
+            ("reverse", reverse::<C>),
+        ] {
+            let batched = call(&c, [&yy, &yy_t, &dyy, &data, &data_t, &ddata]);
+            for lane in 0..l {
+                let b = lane / nk;
+                let single = call(
+                    &c,
+                    [
+                        &yy[b * n..][..n],
+                        &yy_t[lane * n..][..n],
+                        &dyy[lane * n..][..n],
+                        &data[b * nd..][..nd],
+                        &data_t[lane * nd..][..nd],
+                        &ddata[lane * nd..][..nd],
+                    ],
+                );
+                for (i, (batched, single)) in batched.iter().zip(&single).enumerate() {
+                    let len = single.len();
+                    let what = format!("{name} result {i} lane {lane}");
+                    assert!(single.iter().any(|x| *x != 0.0), "{what} is zero");
+                    assert_close(&batched[lane * len..][..len], single, &what);
+                }
+            }
+        }
+    }
+
     // reset and stop functions, nonlinear in the state, the inputs and an
     // input-dependent tensor
     const RESET_STOP: &str = "
@@ -3533,40 +3639,53 @@ mod second_order {
 
     /// The second-order checks on backend `$backend` with compiler mode `$mode`
     macro_rules! second_order_tests {
-        ($name:ident, $backend:ty, $mode:expr $(, #[$attr:meta])*) => {
+        ($name:ident, $backend:ty, $mode:expr) => {
             mod $name {
                 use super::*;
 
-            #[test]
-            $(#[$attr])*
-            fn second_order_logistic() {
-                second_order_check::<$backend>(LOGISTIC, &[0.4], &[1.2, 2.5], &[0], $mode);
-            }
+                #[test]
+                fn second_order_logistic() {
+                    second_order_check::<$backend>(LOGISTIC, &[0.4], &[1.2, 2.5], &[0], $mode);
+                }
 
-            #[test]
-            $(#[$attr])*
-            fn second_order_robertson() {
-                second_order_check::<$backend>(ROBERTSON, &[0.9, 1e-3, 0.1], &[0.04, 1e4, 3e7], &[0], $mode);
-            }
+                #[test]
+                fn second_order_robertson() {
+                    second_order_check::<$backend>(
+                        ROBERTSON,
+                        &[0.9, 1e-3, 0.1],
+                        &[0.04, 1e4, 3e7],
+                        &[0],
+                        $mode,
+                    );
+                }
 
-            #[test]
-            $(#[$attr])*
-            fn second_order_nonlinear_data() {
-                second_order_check::<$backend>(NONLINEAR_DATA, &[0.7, -0.4], &[0.8, 1.3], &[0], $mode);
-            }
+                #[test]
+                fn second_order_nonlinear_data() {
+                    second_order_check::<$backend>(
+                        NONLINEAR_DATA,
+                        &[0.7, -0.4],
+                        &[0.8, 1.3],
+                        &[0],
+                        $mode,
+                    );
+                }
 
-            #[test]
-            $(#[$attr])*
-            fn second_order_reset_stop() {
-                second_order_check::<$backend>(RESET_STOP, &[0.7, -0.4], &[0.8, 1.3], &[0], $mode);
-            }
+                #[test]
+                fn second_order_reset_stop() {
+                    second_order_check::<$backend>(
+                        RESET_STOP,
+                        &[0.7, -0.4],
+                        &[0.8, 1.3],
+                        &[0],
+                        $mode,
+                    );
+                }
 
-            // The compiled code reads a tensor back from data if the index is `N`, or if the
-            // tensor is calculated in a different loop.
-            #[test]
-            $(#[$attr])*
-            fn second_order_model_index_input_tensor() {
-                let text = "
+                // The compiled code reads a tensor back from data if the index is `N`, or if the
+                // tensor is calculated in a different loop.
+                #[test]
+                fn second_order_model_index_input_tensor() {
+                    let text = "
                     in_i { a = 1, b = 3 }
                     r_i { a, b }
                     u_i { y = 1 }
@@ -3575,13 +3694,12 @@ mod second_order {
                     stop_i { r_i[N] * y - 2 }
                     out_i { r_i[N] * y, y }
                 ";
-                second_order_check::<$backend>(text, &[0.7], &[0.8, 1.3], &[0, 1], $mode);
-            }
+                    second_order_check::<$backend>(text, &[0.7], &[0.8, 1.3], &[0, 1], $mode);
+                }
 
-            #[test]
-            $(#[$attr])*
-            fn second_order_model_index_nonlinear_tensor() {
-                let text = "
+                #[test]
+                fn second_order_model_index_nonlinear_tensor() {
+                    let text = "
                     in_i { a = 1, b = 3 }
                     r_i { a * b, exp(b) }
                     u_i { y = r_i[N] * r_i[N] }
@@ -3590,20 +3708,68 @@ mod second_order {
                     stop_i { r_i[N] * r_i[N] * y - 2 }
                     out_i { r_i[N] * r_i[N] * y, sin(y) }
                 ";
-                second_order_check::<$backend>(text, &[0.7], &[0.8, 1.3], &[0, 1], $mode);
-            }
+                    second_order_check::<$backend>(text, &[0.7], &[0.8, 1.3], &[0, 1], $mode);
+                }
 
-            #[test]
-            $(#[$attr])*
-            fn second_order_model_index_state_tensor() {
-                second_order_check::<$backend>(STATE_TENSOR, &[0.7], &[0.8, 1.3], &[0, 1], $mode);
-            }
+                #[test]
+                fn second_order_model_index_state_tensor() {
+                    second_order_check::<$backend>(
+                        STATE_TENSOR,
+                        &[0.7],
+                        &[0.8, 1.3],
+                        &[0, 1],
+                        $mode,
+                    );
+                }
 
-            #[test]
-            $(#[$attr])*
-            fn second_order_tensor_in_other_loop() {
-                second_order_check::<$backend>(&loop_text(20), &direction(20, 0.4), &[0.8, 1.3], &[0], $mode);
-            }
+                #[test]
+                fn second_order_tensor_in_other_loop() {
+                    second_order_check::<$backend>(
+                        &loop_text(20),
+                        &direction(20, 0.4),
+                        &[0.8, 1.3],
+                        &[0],
+                        $mode,
+                    );
+                }
+
+                #[test]
+                fn second_order_stages() {
+                    second_order_check::<$backend>(
+                        &stages_text(40),
+                        &direction(40, 0.4),
+                        &[0.8, 1.3],
+                        &[0],
+                        $mode,
+                    );
+                }
+
+                #[test]
+                fn second_order_merged_stages() {
+                    second_order_check::<$backend>(
+                        &merged_stages_text(40),
+                        &direction(40, 0.4),
+                        &[0.8, 1.3],
+                        &[0],
+                        $mode,
+                    );
+                }
+
+                #[test]
+                fn second_order_scalar_contraction() {
+                    second_order_check::<$backend>(
+                        &scalar_contraction_text(20),
+                        &direction(20, 0.4),
+                        &[0.8, 1.3],
+                        &[0],
+                        $mode,
+                    );
+                }
+
+                #[test]
+                fn second_order_batched() {
+                    batched_check::<$backend>($mode);
+                }
             }
         };
     }
@@ -3613,15 +3779,15 @@ mod second_order {
     second_order_tests!(
         llvm_threaded,
         Llvm<f64>,
-        CompilerMode::MultiThreaded(Some(2)),
-        #[ignore = "second order not yet supported"]
+        CompilerMode::MultiThreaded(Some(4))
     );
     #[cfg(feature = "cuda")]
+    second_order_tests!(cuda, Cuda<f64>, CompilerMode::SingleThreaded);
+    #[cfg(feature = "cuda")]
     second_order_tests!(
-        cuda,
+        cuda_threaded,
         Cuda<f64>,
-        CompilerMode::SingleThreaded,
-        #[ignore = "second order not yet supported"]
+        CompilerMode::MultiThreaded(Some(4))
     );
 
     #[test]
@@ -3652,16 +3818,6 @@ mod second_order {
             &[1.0],
             &[1.0, 1.0],
         );
-    }
-
-    #[test]
-    fn second_order_threaded_is_error() {
-        let err = compile::<Llvm<f64>>(ROBERTSON, true, CompilerMode::MultiThreaded(Some(2)))
-            .err()
-            .expect("threaded second-order compile must fail");
-        assert!(err
-            .to_string()
-            .contains("second-order autodiff is not supported for multi-threaded models"));
     }
 }
 

@@ -5,7 +5,6 @@ use inkwell::intrinsics::Intrinsic;
 use inkwell::module::{Linkage, Module};
 use inkwell::types::BasicMetadataTypeEnum;
 use inkwell::values::{BasicMetadataValueEnum, FunctionValue, IntValue};
-use inkwell::IntPredicate;
 use std::path::PathBuf;
 
 use super::CodeGen;
@@ -87,21 +86,9 @@ fn libdevice_path() -> Result<PathBuf> {
 }
 
 impl<'ctx> CodeGen<'ctx> {
-    pub(crate) fn build_umin(
-        &self,
-        a: IntValue<'ctx>,
-        b: IntValue<'ctx>,
-        name: &str,
-    ) -> Result<IntValue<'ctx>> {
-        let lt = self
-            .builder
-            .build_int_compare(IntPredicate::ULT, a, b, name)?;
-        Ok(self.builder.build_select(lt, a, b, name)?.into_int_value())
-    }
-
-    /// Waits for all threads of the block.
-    /// A non-aligned block barrier (sm_70+): the threads of a warp may reach it at different
-    /// instructions, as in the reverse pass of a function with empty thread ranges.
+    /// Waits for all threads of the block, with a non-aligned barrier (sm_70+): the threads of a
+    /// warp may reach it at different instructions, as in the reverse pass of a function with
+    /// empty thread ranges.
     pub(crate) fn jit_block_barrier(&mut self) -> Result<()> {
         let intrinsic = ["llvm.nvvm.barrier.cta.sync.all", "llvm.nvvm.barrier.sync"]
             .iter()
@@ -199,12 +186,12 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
     /// Adds `<name>_kernel`, which runs `function` for lanes of the call. Its args are
-    /// `(nlanes, threads_per_lane, ...)` then each arg of `function` (without `thread_id` and
-    /// `thread_dim`), a pointer followed by its `(lanes, lane_len)`. Lane `l` of the call reads
-    /// lane `l * lanes / nlanes` of a pointer arg (see [crate::execution::lanes]). Lane `l` is
-    /// run by threads `l * threads_per_lane..(l + 1) * threads_per_lane` of the grid; the threads
-    /// past the last lane run with `thread_id == thread_dim`, which computes nothing but takes
-    /// part in the block barriers.
+    /// `(nlanes, threads_per_lane, lane_offset, ...)` then each arg of `function` (without
+    /// `thread_id` and `thread_dim`), a pointer followed by its `(lanes, lane_len)`. Lane `l` of
+    /// the call reads lane `l * lanes / nlanes` of a pointer arg (see [crate::execution::lanes]).
+    /// Lane `lane_offset + l` is run by threads `l * threads_per_lane..(l + 1) * threads_per_lane`
+    /// of the grid, which must have no other threads: every thread of a block takes part in its
+    /// barriers.
     fn compile_kernel(&mut self, function: FunctionValue<'ctx>, name: &str) -> Result<()> {
         let i32_type = self.context.i32_type();
         let i64_type = self.context.i64_type();
@@ -215,7 +202,7 @@ impl<'ctx> CodeGen<'ctx> {
         } else {
             fn_params.len() - 2
         };
-        let mut kernel_params: Vec<BasicMetadataTypeEnum> = vec![i32_type.into(), i32_type.into()];
+        let mut kernel_params: Vec<BasicMetadataTypeEnum> = vec![i32_type.into(); 3];
         for p in &fn_params[..nargs] {
             kernel_params.push(*p);
             if p.is_pointer_type() {
@@ -240,26 +227,17 @@ impl<'ctx> CodeGen<'ctx> {
         let tid = self.read_sreg("tid.x")?;
         let block_start = self.builder.build_int_mul(ctaid, ntid, "block_start")?;
         let gid = self.builder.build_int_add(block_start, tid, "gid")?;
+        let lane_offset = kernel.get_nth_param(2).unwrap().into_int_value();
         let lane = self.builder.build_int_unsigned_div(gid, tpl, "lane")?;
+        let lane = self.builder.build_int_add(lane, lane_offset, "lane")?;
         let lane_tid = self.builder.build_int_unsigned_rem(gid, tpl, "lane_tid")?;
-        let valid = self
-            .builder
-            .build_int_compare(IntPredicate::ULT, lane, nlanes, "valid")?;
-        let lane = self
-            .builder
-            .build_select(valid, lane, i32_type.const_zero(), "lane")?
-            .into_int_value();
-        let lane_tid = self
-            .builder
-            .build_select(valid, lane_tid, tpl, "lane_tid")?
-            .into_int_value();
 
         let lane64 = self.builder.build_int_z_extend(lane, i64_type, "lane64")?;
         let nlanes64 = self
             .builder
             .build_int_z_extend(nlanes, i64_type, "nlanes64")?;
         let mut args: Vec<BasicMetadataValueEnum> = Vec::new();
-        let mut k = 2;
+        let mut k = 3;
         for p in &fn_params[..nargs] {
             let value = kernel.get_nth_param(k).unwrap();
             k += 1;
@@ -288,26 +266,10 @@ impl<'ctx> CodeGen<'ctx> {
             args.push(ptr.into());
         }
 
-        if unthreaded {
-            let call_block = self.context.append_basic_block(kernel, "call");
-            let exit_block = self.context.append_basic_block(kernel, "exit");
-            let first = self.builder.build_int_compare(
-                IntPredicate::EQ,
-                lane_tid,
-                i32_type.const_zero(),
-                "first",
-            )?;
-            let run = self.builder.build_and(valid, first, "run")?;
-            self.builder
-                .build_conditional_branch(run, call_block, exit_block)?;
-            self.builder.position_at_end(call_block);
-            self.builder.build_call(function, &args, "")?;
-            self.builder.build_unconditional_branch(exit_block)?;
-            self.builder.position_at_end(exit_block);
-        } else {
+        if !unthreaded {
             args.extend([BasicMetadataValueEnum::from(lane_tid), tpl.into()]);
-            self.builder.build_call(function, &args, "")?;
         }
+        self.builder.build_call(function, &args, "")?;
         self.builder.build_return(None)?;
         if kernel.verify(true) {
             Ok(())

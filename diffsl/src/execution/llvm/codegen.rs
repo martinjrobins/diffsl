@@ -1887,15 +1887,7 @@ impl<'ctx> CodeGen<'ctx> {
                     thread_dim,
                     "end",
                 )?;
-                if self.gpu {
-                    // a padding thread, with `thread_id == thread_dim`, gets no elements
-                    (
-                        self.build_umin(start, size, "start_clamped")?,
-                        self.build_umin(end, size, "end_clamped")?,
-                    )
-                } else {
-                    (start, end)
-                }
+                (start, end)
             }
         };
 

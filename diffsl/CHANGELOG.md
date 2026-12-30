@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0](https://github.com/martinjrobins/diffsl/compare/v0.15.0...v0.16.0) - 2026-12-30
+
+### Added
+
+- *(interp1d)* allow y to be input and time varying ([#165](https://github.com/martinjrobins/diffsl/pull/165))
+
+### Fixed
+
+- broadcast_to_shape_at with scalar expressions ([#166](https://github.com/martinjrobins/diffsl/pull/166))
+
 ## [0.15.0](https://github.com/martinjrobins/diffsl/compare/v0.14.0...v0.15.0) - 2026-12-29
 
 ### Added

@@ -169,6 +169,10 @@ name = "pybamm_dfn"
 harness = false
 
 [[bench]]
+name = "small_models"
+harness = false
+
+[[bench]]
 name = "cuda_threads_per_lane"
 harness = false
 required-features = ["cuda", "llvm"]

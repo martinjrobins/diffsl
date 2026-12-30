@@ -9,6 +9,7 @@
 //! every lane). Args with a lane length of zero are not batched.
 
 use std::marker::PhantomData;
+#[cfg(any(test, feature = "rayon"))]
 use std::ops::Range;
 
 /// How the lanes of an arg are placed in memory.
@@ -332,6 +333,7 @@ pub(crate) struct LaneArg<'a, T> {
 }
 
 impl<'a, T> LaneArg<'a, T> {
+    #[inline(always)]
     pub(crate) fn new(arg: LaneSlice<'a, T>, lane_len: usize, name: &'static str) -> Self {
         Self {
             ptr: arg.ptr as *mut T,
@@ -346,6 +348,7 @@ impl<'a, T> LaneArg<'a, T> {
     }
 
     /// An arg written by the call.
+    #[inline(always)]
     pub(crate) fn new_mut(arg: LaneSliceMut<'a, T>, lane_len: usize, name: &'static str) -> Self {
         let mut arg = Self::new(arg.into(), lane_len, name);
         arg.shape.mutable = true;

@@ -319,6 +319,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
             .collect()
     }
 
+    #[inline(always)]
     pub fn get_tensor_data<'a>(&self, name: &str, data: &'a [T]) -> Option<&'a [T]> {
         if let Some(get_func) = self.jit_get_tensor_functions.data_map.get(name) {
             let mut tensor_data: *mut T = std::ptr::null_mut();
@@ -364,6 +365,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         }
     }
 
+    #[inline(always)]
     pub fn get_tensor_data_mut<'a>(&self, name: &str, data: &'a mut [T]) -> Option<&'a mut [T]> {
         if let Some(get_func) = self.jit_get_tensor_functions.data_map.get(name) {
             let mut tensor_data: *mut T = std::ptr::null_mut();
@@ -384,30 +386,44 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     }
 
     #[cfg(feature = "rayon")]
+    #[inline(always)]
     fn with_threading<F>(&self, f: F)
     where
         F: Fn(u32, u32) + Sync + Send,
     {
         #[cfg(feature = "rayon")]
         if let (Some(thread_pool), Some(thread_lock)) = (&self.thread_pool, &self.thread_lock) {
-            let _lock = thread_lock.lock().unwrap();
-            let dim = thread_pool.current_num_threads();
-            unsafe {
-                (self.jit_functions.barrier_init.unwrap())();
-            }
-            thread_pool.broadcast(|ctx| {
-                let idx = ctx.index() as u32;
-                let dim = dim as u32;
-                // internal barriers in f use active spin-locks, so all threads
-                // must be available so the spin-locks can be released
-                f(idx, dim);
-            });
+            self.broadcast(thread_pool, thread_lock, f);
         } else {
             f(0, 1);
         }
     }
 
+    /// Not inline, to keep a call without threads small.
+    #[cfg(feature = "rayon")]
+    #[inline(never)]
+    fn broadcast(
+        &self,
+        thread_pool: &ThreadPool,
+        thread_lock: &std::sync::Mutex<()>,
+        f: impl Fn(u32, u32) + Sync + Send,
+    ) {
+        let _lock = thread_lock.lock().unwrap();
+        let dim = thread_pool.current_num_threads();
+        unsafe {
+            (self.jit_functions.barrier_init.unwrap())();
+        }
+        thread_pool.broadcast(|ctx| {
+            let idx = ctx.index() as u32;
+            let dim = dim as u32;
+            // internal barriers in f use active spin-locks, so all threads
+            // must be available so the spin-locks can be released
+            f(idx, dim);
+        });
+    }
+
     #[cfg(not(feature = "rayon"))]
+    #[inline(always)]
     fn with_threading<F>(&self, f: F)
     where
         F: Fn(u32, u32),
@@ -415,6 +431,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         f(0, 1);
     }
 
+    #[inline(always)]
     fn lane_len(&self, kind: ArgKind) -> usize {
         match kind {
             ArgKind::State => self.number_of_states,
@@ -425,6 +442,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         }
     }
 
+    #[inline(always)]
     fn arg<'a>(
         &self,
         arg: impl Into<LaneSlice<'a, T>>,
@@ -434,6 +452,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         LaneArg::new(arg.into(), self.lane_len(kind), name)
     }
 
+    #[inline(always)]
     fn arg_mut<'a>(
         &self,
         arg: impl Into<LaneSliceMut<'a, T>>,
@@ -443,10 +462,12 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         LaneArg::new_mut(arg.into(), self.lane_len(kind), name)
     }
 
+    #[inline(always)]
     fn state<'a>(&self, arg: impl Into<LaneSlice<'a, T>>, name: &'static str) -> LaneArg<'a, T> {
         self.arg(arg, ArgKind::State, name)
     }
 
+    #[inline(always)]
     fn state_mut<'a>(
         &self,
         arg: impl Into<LaneSliceMut<'a, T>>,
@@ -455,10 +476,12 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         self.arg_mut(arg, ArgKind::State, name)
     }
 
+    #[inline(always)]
     fn stop<'a>(&self, arg: impl Into<LaneSlice<'a, T>>, name: &'static str) -> LaneArg<'a, T> {
         self.arg(arg, ArgKind::Stop, name)
     }
 
+    #[inline(always)]
     fn stop_mut<'a>(
         &self,
         arg: impl Into<LaneSliceMut<'a, T>>,
@@ -467,10 +490,12 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         self.arg_mut(arg, ArgKind::Stop, name)
     }
 
+    #[inline(always)]
     fn out<'a>(&self, arg: impl Into<LaneSlice<'a, T>>, name: &'static str) -> LaneArg<'a, T> {
         self.arg(arg, ArgKind::Out, name)
     }
 
+    #[inline(always)]
     fn out_mut<'a>(
         &self,
         arg: impl Into<LaneSliceMut<'a, T>>,
@@ -479,10 +504,12 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         self.arg_mut(arg, ArgKind::Out, name)
     }
 
+    #[inline(always)]
     fn data<'a>(&self, arg: impl Into<LaneSlice<'a, T>>, name: &'static str) -> LaneArg<'a, T> {
         self.arg(arg, ArgKind::Data, name)
     }
 
+    #[inline(always)]
     fn data_mut<'a>(
         &self,
         arg: impl Into<LaneSliceMut<'a, T>>,
@@ -491,10 +518,12 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         self.arg_mut(arg, ArgKind::Data, name)
     }
 
+    #[inline(always)]
     fn inputs<'a>(&self, arg: impl Into<LaneSlice<'a, T>>, name: &'static str) -> LaneArg<'a, T> {
         self.arg(arg, ArgKind::Inputs, name)
     }
 
+    #[inline(always)]
     fn inputs_mut<'a>(
         &self,
         arg: impl Into<LaneSliceMut<'a, T>>,
@@ -507,32 +536,54 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     /// [crate::execution::lanes]). Lanes run in parallel, each on one thread, if that uses at least
     /// as many threads as splitting a lane; otherwise serially, each split unless
     /// `threaded == false`.
+    ///
+    /// This, its callers and the arg functions are always inline, so that a call with one lane keeps
+    /// its args in registers. Otherwise a call of a small model is about twice as slow.
+    #[inline(always)]
     fn for_each_lane<const N: usize>(
         &self,
         args: [LaneArg<'_, T>; N],
         threaded: bool,
         f: impl Fn([*mut T; N], u32, u32) + Sync + Send,
     ) {
-        let base = SendPtrs(args.map(|a| a.ptr));
-        let run = |ptrs: SendPtrs<T, N>, threaded: bool| {
-            if threaded {
-                self.with_threading(|i, dim| f(ptrs.get(), i, dim));
-            } else {
-                f(ptrs.get(), 0, 1);
-            }
-        };
-        // the lane arithmetic below costs more than a call of a small model
+        // the lane arithmetic of a batched call costs more than a call of a small model
         if args.iter().all(|a| a.shape().is_one_lane()) {
-            run(base, threaded);
-            return;
+            self.run_lane(SendPtrs(args.map(|a| a.ptr)), threaded, &f);
+        } else {
+            self.for_each_batch_lane(args, threaded, f);
         }
+    }
+
+    #[inline(always)]
+    fn run_lane<const N: usize>(
+        &self,
+        ptrs: SendPtrs<T, N>,
+        threaded: bool,
+        f: &(impl Fn([*mut T; N], u32, u32) + Sync + Send),
+    ) {
+        if threaded {
+            self.with_threading(|i, dim| f(ptrs.get(), i, dim));
+        } else {
+            f(ptrs.get(), 0, 1);
+        }
+    }
+
+    /// Not inline, to keep the stack frame of a call with one lane small.
+    #[inline(never)]
+    fn for_each_batch_lane<const N: usize>(
+        &self,
+        args: [LaneArg<'_, T>; N],
+        threaded: bool,
+        f: impl Fn([*mut T; N], u32, u32) + Sync + Send,
+    ) {
+        let base = SendPtrs(args.map(|a| a.ptr));
         let lanes = Lanes::new(&args.map(|a| a.shape()));
         let run_lane = |l: usize, threaded: bool| {
             let base = base.get();
             let ptrs = SendPtrs(std::array::from_fn(|i| unsafe {
                 base[i].add(lanes.offset(i, l))
             }));
-            run(ptrs, threaded);
+            self.run_lane(ptrs, threaded, &f);
         };
         #[cfg(feature = "rayon")]
         {
@@ -608,6 +659,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         }
     }
 
+    #[inline(always)]
     pub fn set_u0<'a>(
         &self,
         yy: impl Into<LaneSliceMut<'a, T>>,
@@ -619,6 +671,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     }
 
     /// Writes the computed tensors to `data`, see [Compiler].
+    #[inline(always)]
     pub fn set_u0_sgrad<'a>(
         &self,
         yy: impl Into<LaneSlice<'a, T>>,
@@ -639,6 +692,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     }
 
     /// Writes the computed tensors to `data`, see [Compiler].
+    #[inline(always)]
     pub fn set_u0_rgrad<'a>(
         &self,
         yy: impl Into<LaneSlice<'a, T>>,
@@ -659,6 +713,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     }
 
     /// Writes the computed tensors to `data`, see [Compiler].
+    #[inline(always)]
     pub fn set_u0_grad<'a>(
         &self,
         yy: impl Into<LaneSlice<'a, T>>,
@@ -678,6 +733,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         });
     }
 
+    #[inline(always)]
     pub fn calc_stop<'a>(
         &self,
         t: T,
@@ -699,6 +755,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
 
     /// Writes the computed tensors to `data`, see [Compiler].
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     pub fn calc_stop_grad<'a>(
         &self,
         t: T,
@@ -726,6 +783,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
 
     /// Writes the computed tensors to `data`, see [Compiler].
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     pub fn calc_stop_rgrad<'a>(
         &self,
         t: T,
@@ -752,6 +810,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     }
 
     /// Writes the computed tensors to `data`, see [Compiler].
+    #[inline(always)]
     pub fn calc_stop_sgrad<'a>(
         &self,
         t: T,
@@ -776,6 +835,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     }
 
     /// Writes the computed tensors to `data`, see [Compiler].
+    #[inline(always)]
     pub fn calc_stop_srgrad<'a>(
         &self,
         t: T,
@@ -799,6 +859,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         });
     }
 
+    #[inline(always)]
     pub fn reset<'a>(
         &self,
         t: T,
@@ -823,6 +884,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
 
     /// Writes the computed tensors to `data`, see [Compiler].
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     pub fn reset_grad<'a>(
         &self,
         t: T,
@@ -853,6 +915,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
 
     /// Writes the computed tensors to `data`, see [Compiler].
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     pub fn reset_rgrad<'a>(
         &self,
         t: T,
@@ -882,6 +945,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     }
 
     /// Writes the computed tensors to `data`, see [Compiler].
+    #[inline(always)]
     pub fn reset_sgrad<'a>(
         &self,
         t: T,
@@ -909,6 +973,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     }
 
     /// Writes the computed tensors to `data`, see [Compiler].
+    #[inline(always)]
     pub fn reset_srgrad<'a>(
         &self,
         t: T,
@@ -935,6 +1000,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         });
     }
 
+    #[inline(always)]
     pub fn rhs<'a>(
         &self,
         t: T,
@@ -961,6 +1027,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         self.has_reset
     }
 
+    #[inline(always)]
     pub fn mass<'a>(
         &self,
         t: T,
@@ -992,6 +1059,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
 
     /// Writes the computed tensors to `data`, see [Compiler].
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     pub fn rhs_grad<'a>(
         &self,
         t: T,
@@ -1018,6 +1086,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
 
     /// Writes the computed tensors to `data`, see [Compiler].
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     pub fn rhs_rgrad<'a>(
         &self,
         t: T,
@@ -1043,6 +1112,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     }
 
     /// Writes the computed tensors to `data`, see [Compiler].
+    #[inline(always)]
     pub fn mass_rgrad<'a>(
         &self,
         t: T,
@@ -1069,6 +1139,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     }
 
     /// Writes the computed tensors to `data`, see [Compiler].
+    #[inline(always)]
     pub fn rhs_sgrad<'a>(
         &self,
         t: T,
@@ -1092,6 +1163,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     }
 
     /// Writes the computed tensors to `data`, see [Compiler].
+    #[inline(always)]
     pub fn rhs_srgrad<'a>(
         &self,
         t: T,
@@ -1114,6 +1186,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         });
     }
 
+    #[inline(always)]
     pub fn calc_out<'a>(
         &self,
         t: T,
@@ -1134,6 +1207,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
 
     /// Writes the computed tensors to `data`, see [Compiler].
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     pub fn calc_out_grad<'a>(
         &self,
         t: T,
@@ -1160,6 +1234,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
 
     /// Writes the computed tensors to `data`, see [Compiler].
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     pub fn calc_out_rgrad<'a>(
         &self,
         t: T,
@@ -1185,6 +1260,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     }
 
     /// Writes the computed tensors to `data`, see [Compiler].
+    #[inline(always)]
     pub fn calc_out_sgrad<'a>(
         &self,
         t: T,
@@ -1208,6 +1284,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     }
 
     /// Writes the computed tensors to `data`, see [Compiler].
+    #[inline(always)]
     pub fn calc_out_srgrad<'a>(
         &self,
         t: T,
@@ -1267,6 +1344,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
 
     /// `data` holds one lane per batch member, and `inputs` one lane per batch member or a single
     /// lane for all of them.
+    #[inline(always)]
     pub fn set_inputs<'a>(
         &self,
         inputs: impl Into<LaneSlice<'a, T>>,
@@ -1278,6 +1356,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         self.for_each_lane(args, false, |p, _, _| unsafe { f(p[0], p[1], model_index) });
     }
 
+    #[inline(always)]
     pub fn get_inputs<'a>(
         &self,
         inputs: impl Into<LaneSliceMut<'a, T>>,
@@ -1288,6 +1367,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         self.for_each_lane(args, false, |p, _, _| unsafe { f(p[0], p[1]) });
     }
 
+    #[inline(always)]
     pub fn set_inputs_grad<'a>(
         &self,
         inputs: impl Into<LaneSlice<'a, T>>,
@@ -1308,6 +1388,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         });
     }
 
+    #[inline(always)]
     pub fn set_inputs_rgrad<'a>(
         &self,
         inputs: impl Into<LaneSlice<'a, T>>,
@@ -1368,6 +1449,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     /// `ddata_t` to zero. The first derivative in direction 1 is in `drr` and the second
     /// derivative is in `drr_t`.
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     pub fn rhs_grad_grad<'a>(
         &self,
         t: T,
@@ -1414,6 +1496,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     /// The first-order adjoint is in `dyy` (state) and `ddata` (read the inputs part with
     /// [Self::get_inputs]). Its tangent is in `dyy_t` and `ddata_t`.
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     pub fn rhs_rgrad_grad<'a>(
         &self,
         t: T,
@@ -1455,6 +1538,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     /// Forward-over-reverse derivative of [Self::rhs_srgrad]. The same as
     /// [Self::rhs_rgrad_grad], but with no state adjoint.
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     pub fn rhs_srgrad_grad<'a>(
         &self,
         t: T,
@@ -1494,6 +1578,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     /// Forward-over-forward derivative of the output. The args are the same as for
     /// [Self::rhs_grad_grad]. The second derivative is in `dout_t`.
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     pub fn calc_out_grad_grad<'a>(
         &self,
         t: T,
@@ -1535,6 +1620,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     /// Forward-over-reverse derivative of the output. The args are the same as for
     /// [Self::rhs_rgrad_grad].
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     pub fn calc_out_rgrad_grad<'a>(
         &self,
         t: T,
@@ -1576,6 +1662,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     /// Forward-over-reverse derivative of [Self::calc_out_srgrad]. The args are the same as
     /// for [Self::rhs_srgrad_grad].
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     pub fn calc_out_srgrad_grad<'a>(
         &self,
         t: T,
@@ -1617,6 +1704,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     /// derivative is in `dreset_t`.
     /// Returns at once if the reset output is empty.
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     pub fn reset_grad_grad<'a>(
         &self,
         t: T,
@@ -1663,6 +1751,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     /// [Self::rhs_rgrad_grad].
     /// Returns at once if the reset output is empty.
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     pub fn reset_rgrad_grad<'a>(
         &self,
         t: T,
@@ -1709,6 +1798,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     /// [Self::rhs_srgrad_grad].
     /// Returns at once if the reset output is empty.
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     pub fn reset_srgrad_grad<'a>(
         &self,
         t: T,
@@ -1754,6 +1844,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     /// derivative is in `dstop_t`.
     /// Panics if the model has no stop function.
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     pub fn calc_stop_grad_grad<'a>(
         &self,
         t: T,
@@ -1797,6 +1888,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     /// [Self::rhs_rgrad_grad].
     /// Panics if the model has no stop function.
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     pub fn calc_stop_rgrad_grad<'a>(
         &self,
         t: T,
@@ -1840,6 +1932,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     /// [Self::rhs_srgrad_grad].
     /// Panics if the model has no stop function.
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     pub fn calc_stop_srgrad_grad<'a>(
         &self,
         t: T,
@@ -1882,6 +1975,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     /// [Self::set_inputs]), and set `ddata_t` to zero. The first derivative is in `dyy` and
     /// the second derivative is in `dyy_t`.
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     pub fn set_u0_grad_grad<'a>(
         &self,
         yy: impl Into<LaneSlice<'a, T>>,
@@ -1906,6 +2000,7 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     /// adjoint is in `ddata` and its tangent is in `ddata_t` (read the inputs part with
     /// [Self::get_inputs]).
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     pub fn set_u0_rgrad_grad<'a>(
         &self,
         yy: impl Into<LaneSlice<'a, T>>,

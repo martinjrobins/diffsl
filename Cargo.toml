@@ -18,8 +18,11 @@ repository = "https://github.com/martinjrobins/diffsl"
 opt-level = 0
 debug = true
 
+# the same as diffsol: the overhead of a call depends on these
 [profile.bench]
 debug = true
+lto = "thin"
+codegen-units = 1
 
 [profile.release]
 opt-level = 3

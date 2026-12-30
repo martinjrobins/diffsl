@@ -38,7 +38,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-7d32e0d1.js";
+            window.path_to_searchindex_js = "searchindex-985274f7.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-edacbe1f.js"></script>
@@ -608,8 +608,9 @@ r { piecewise(x, x * x, -x) }
 </code></pre>
 <h3 id="interp1dx_i-y_i-q"><a class="header" href="#interp1dx_i-y_i-q"><code>interp1d(x_i, y_i, q)</code></a></h3>
 <p>The <code>interp1d</code> function performs 1D piecewise linear interpolation. <code>x_i</code> and <code>y_i</code>
-must be compile-time constant 1D dense tensors of equal length. The query point
-<code>q</code> can be a scalar or a tensor. Out-of-range queries are clamped to the
+must be 1D dense tensors of equal length, with at least 2 elements. <code>x_i</code> must be a
+compile-time constant, but <code>y_i</code> can also depend on the inputs, the time or the state.
+The query point <code>q</code> can be a scalar or a tensor. Out-of-range queries are clamped to the
 endpoints.</p>
 <p><code>x_i</code> must be <strong>strictly increasing</strong>; an error is reported at compile time if
 it is not.</p>
@@ -624,9 +625,22 @@ r { interp1d(xs_i, ys_i, 5.0) }     # =&gt; 3.0
 q_j { 0.0, 5.0, 10.0, 15.0, 20.0 }
 r_j { interp1d(xs_i, ys_i, q_j) }   # =&gt; [1.0, 3.0, 5.0, 10.0, 15.0]
 
-# the first two arguments may be any constant 1D dense expression
+# the first two arguments may be any 1D dense expression, the first must be constant
 r { interp1d(xs_i * 2.0, ys_i + 1.0, 5.0) }
 </code></pre>
+<p>The values of <code>y_i</code> can be inputs of the model, for example to fit a time-varying
+parameter to data:</p>
+<pre><code class="language-diffsl">in_i { (0:3): ys = 1, scale = 1 }
+xs_i { 0.0, 10.0, 20.0 }
+u { y = 1 }
+F { -interp1d(xs_i, scale * ys_i, t) * y }
+</code></pre>
+<p>The expression for <code>y_i</code> is evaluated only at the two points on each side of <code>q</code>. If it is
+expensive but constant, put it in its own tensor so that it is calculated only once. The
+derivative with respect to <code>q</code> is zero if <code>q</code> is out of range.</p>
+<p>Each output element is assumed to depend on all of <code>y_i</code>, because the points that it
+uses can change with <code>q</code>. Thus the sparsity pattern of the sensitivities is dense in
+the columns of <code>y_i</code>.</p>
 <h2 id="pre-defined-variables"><a class="header" href="#pre-defined-variables">Pre-defined variables</a></h2>
 <p>There are two predefined variables in DiffSL. The first is the scalar <code>t</code> which is the current time, this allows the equations to be written as functions of time. For example</p>
 <pre><code class="language-diffsl">F_i { t + sin(t) }

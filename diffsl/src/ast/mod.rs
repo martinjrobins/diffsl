@@ -789,6 +789,7 @@ impl<'a> Ast<'a> {
     }
 
     /// True if this is the number zero, or a call argument with this value
+    #[cfg(feature = "cranelift")]
     pub(crate) fn is_zero(&self) -> bool {
         match &self.kind {
             AstKind::CallArg(arg) => arg.expression.is_zero(),

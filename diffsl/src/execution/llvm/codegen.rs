@@ -53,6 +53,7 @@ use crate::execution::module::{
     CodegenModule, CodegenModuleCompile, CodegenModuleEmit, CodegenModuleJit, CodegenModuleLink,
 };
 use crate::execution::object::ObjectModule;
+use crate::execution::ptx::PtxModule;
 use crate::execution::scalar::RealType;
 use crate::execution::{DataLayout, Translation, TranslationFrom, TranslationTo};
 use lazy_static::lazy_static;
@@ -60,8 +61,6 @@ use lazy_static::lazy_static;
 #[path = "gpu.rs"]
 mod gpu;
 use gpu::NVPTX_TRIPLE;
-#[cfg(feature = "cuda")]
-pub(crate) use gpu::{is_unthreaded, KERNEL_FUNCTIONS};
 use std::sync::Mutex;
 
 lazy_static! {
@@ -421,14 +420,6 @@ impl CodegenModuleCompile for LlvmModule {
     }
 }
 
-/// A model compiled to PTX for a CUDA device, see [LlvmModule::to_ptx].
-pub struct PtxModule {
-    pub ptx: String,
-    /// `(n_states, n_inputs, n_outputs, n_data, n_stop, has_mass, has_reset)`, as
-    /// [crate::Compiler::get_dims].
-    pub dims: (usize, usize, usize, usize, usize, bool, bool),
-}
-
 impl LlvmModule {
     /// Compiles `model` to PTX for the CUDA architecture `arch` (e.g. `sm_80`).
     ///
@@ -451,6 +442,7 @@ impl LlvmModule {
             .to_string();
         Ok(PtxModule {
             ptx,
+            real_type,
             dims: module.codegen().dims(model),
         })
     }
@@ -974,7 +966,7 @@ impl CodegenModuleEmit for LlvmModule {
         let buffer = self
             .machine
             .write_to_memory_buffer(module, FileType::Object)
-            .unwrap()
+            .map_err(|e| anyhow!("Failed to emit an object file: {}", e))?
             .as_slice()
             .to_vec();
         Ok(buffer)

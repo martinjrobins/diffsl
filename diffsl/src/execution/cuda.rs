@@ -11,11 +11,16 @@ use cudarc::driver::{
 };
 use cudarc::nvrtc::Ptx;
 
+#[cfg(feature = "llvm")]
 use super::compiler::CompilerOptions;
-use super::lanes::{ArgShape, Lanes};
-use super::llvm::codegen::{is_unthreaded, LlvmModule, KERNEL_FUNCTIONS};
+use super::lanes::{ArgShape, Lanes, Layout};
+#[cfg(feature = "llvm")]
+use super::llvm::codegen::LlvmModule;
+use super::ptx::{is_unthreaded, PtxModule, KERNEL_FUNCTIONS};
 use super::scalar::Scalar;
+#[cfg(feature = "llvm")]
 use crate::discretise::DiscreteModel;
+#[cfg(feature = "llvm")]
 use crate::parser::parse_ds_string;
 
 /// Threads per block of every launch.
@@ -84,6 +89,7 @@ pub struct CudaCompiler<T: Scalar> {
 }
 
 impl<T: Scalar> CudaCompiler<T> {
+    #[cfg(feature = "llvm")]
     pub fn from_discrete_str(code: &str, options: CompilerOptions, ordinal: usize) -> Result<Self> {
         let model = parse_ds_string(code).map_err(|e| anyhow!(e.to_string()))?;
         let model = DiscreteModel::build("diffsl_cuda", &model)
@@ -92,6 +98,7 @@ impl<T: Scalar> CudaCompiler<T> {
     }
 
     /// Compiles `model` for device `ordinal`, at the device's compute capability.
+    #[cfg(feature = "llvm")]
     pub fn from_discrete_model(
         model: &DiscreteModel,
         options: CompilerOptions,
@@ -102,6 +109,24 @@ impl<T: Scalar> CudaCompiler<T> {
         let (major, minor) = ctx.compute_capability()?;
         let arch = format!("sm_{major}{minor}");
         let ptx = LlvmModule::to_ptx(model, options, T::as_real_type(), &arch, code)?;
+        Self::load(ptx, ctx)
+    }
+
+    /// Loads a compiled model on device `ordinal`, whose compute capability must be at least the
+    /// `arch` of `LlvmModule::to_ptx`. Fails if the model does not have the real type `T`. Does not
+    /// need the `llvm` feature.
+    pub fn from_ptx(ptx: PtxModule, ordinal: usize) -> Result<Self> {
+        Self::load(ptx, CudaContext::new(ordinal)?)
+    }
+
+    fn load(ptx: PtxModule, ctx: Arc<CudaContext>) -> Result<Self> {
+        if ptx.real_type != T::as_real_type() {
+            return Err(anyhow!(
+                "Expected a model with real type {}, got {}",
+                T::as_real_type().as_str(),
+                ptx.real_type.as_str()
+            ));
+        }
         let module = ctx.load_module(Ptx::from_src(ptx.ptx))?;
         let kernels = KERNEL_FUNCTIONS
             .iter()
@@ -168,14 +193,14 @@ impl<T: Scalar> CudaCompiler<T> {
     }
 
     /// True if the module has the second-order derivative functions (compiled with
-    /// [CompilerOptions::second_order]).
+    /// [second_order](crate::execution::compiler::CompilerOptions::second_order)).
     pub fn supports_second_order_autodiff(&self) -> bool {
         self.kernels.contains_key("rhs_grad_grad")
     }
 
     fn slice(&self, s: DeviceSlice<T>, lane_len: usize, name: &'static str) -> KernelArg<T> {
         let shape = ArgShape {
-            len: s.len,
+            layout: Layout::Contiguous { len: s.len },
             lane_len,
             mutable: false,
             name,
@@ -208,7 +233,7 @@ impl<T: Scalar> CudaCompiler<T> {
         let shapes = args.each_ref().map(|a| match a {
             KernelArg::Slice(_, shape) => *shape,
             _ => ArgShape {
-                len: 0,
+                layout: Layout::Contiguous { len: 0 },
                 lane_len: 0,
                 mutable: false,
                 name: "",

@@ -18,6 +18,8 @@ use diffsl::{
     discretise::DiscreteModel,
     execution::{
         compiler::{CompilerMode, CompilerOptions},
+        lanes::{LaneSlice, LaneSliceMut},
+        module::{CodegenModuleCompile, CodegenModuleJit},
         scalar::Scalar,
     },
     parser::parse_ds_string,
@@ -77,6 +79,17 @@ macro_rules! generate_tests_f64 {
     };
 }
 
+/// Threaded modes need the `rayon` feature.
+#[allow(dead_code)]
+fn lane_modes() -> Vec<CompilerMode> {
+    let mut modes = vec![CompilerMode::SingleThreaded];
+    if cfg!(feature = "rayon") {
+        // 8: a pool larger than the 3 threads that split a lane
+        modes.extend([2, 8].map(|n| CompilerMode::MultiThreaded(Some(n))));
+    }
+    modes
+}
+
 generate_tests!(test_constants);
 generate_tests!(test_batched_lanes);
 
@@ -101,12 +114,7 @@ fn test_batched_lanes<C: Backend<T>, T: Scalar + RelativeEq>() {
         }
     };
     let t = T::from_f64(0.5).unwrap();
-    for mode in [
-        CompilerMode::SingleThreaded,
-        CompilerMode::MultiThreaded(Some(2)),
-        // a pool larger than the 3 threads that split a lane
-        CompilerMode::MultiThreaded(Some(8)),
-    ] {
+    for mode in lane_modes() {
         let options = CompilerOptions {
             mode,
             ..Default::default()
@@ -179,6 +187,175 @@ fn batched_partial_lane_panics<C: Backend<f64>>() {
     let compiler = C::from_discrete_model(&discrete_model, Default::default(), Some(text)).unwrap();
     let mut data = compiler.get_new_data();
     compiler.rhs(0.0, &[0.0; 3], &mut data, &mut [0.0; 4]);
+}
+
+/// Lanes of `lane_len` elements, with `pad` NaNs after each.
+#[allow(dead_code)]
+struct Strided {
+    buf: Vec<f64>,
+    lane_len: usize,
+    pad: usize,
+}
+
+#[allow(dead_code)]
+impl Strided {
+    fn new(lanes: &[f64], lane_len: usize, pad: usize) -> Self {
+        let buf = lanes
+            .chunks(lane_len)
+            .flat_map(|l| l.iter().copied().chain(std::iter::repeat_n(f64::NAN, pad)))
+            .collect();
+        Self { buf, lane_len, pad }
+    }
+    fn stride(&self) -> usize {
+        self.lane_len + self.pad
+    }
+    fn get(&self) -> LaneSlice<'_, f64> {
+        let nlanes = self.buf.len() / self.stride();
+        unsafe {
+            LaneSlice::from_raw_parts(self.buf.as_ptr(), self.lane_len, self.stride(), nlanes)
+        }
+    }
+    fn get_mut(&mut self) -> LaneSliceMut<'_, f64> {
+        let (stride, nlanes) = (self.stride(), self.buf.len() / self.stride());
+        unsafe {
+            LaneSliceMut::from_raw_parts(self.buf.as_mut_ptr(), self.lane_len, stride, nlanes)
+        }
+    }
+    /// The lanes are `expected`, and the padding is not written.
+    fn assert_lanes(&self, expected: &[f64]) {
+        assert_eq!(
+            self.buf.len() / self.stride(),
+            expected.len() / self.lane_len
+        );
+        for (a, b) in self
+            .buf
+            .chunks(self.stride())
+            .zip(expected.chunks(self.lane_len))
+        {
+            for (a, b) in a.iter().zip(b) {
+                // not exact: threads that split a lane sum its adjoints in any order
+                assert_relative_eq!(*a, *b, max_relative = 1e-13);
+            }
+            assert!(a[self.lane_len..].iter().all(|x| x.is_nan()));
+        }
+    }
+}
+
+/// Strided args, alone and mixed with contiguous args, give the same results as contiguous args.
+#[allow(dead_code)]
+fn strided_lanes<M: CodegenModuleCompile + CodegenModuleJit>() {
+    let text = "
+    in_i { a = 1, b = 2 }
+    u_i { x = 1, y = 2, z = 3 }
+    s_i { a * u_i }
+    F_i { -s_i + b * sin(u_i) }
+    ";
+    let vals = |n: usize| (0..n).map(|i| 0.1 * (i as f64 + 1.0)).collect::<Vec<_>>();
+    let (t, nb, nk, pad) = (0.5, 3, 2, 3);
+    for mode in lane_modes() {
+        let options = CompilerOptions {
+            mode,
+            ..Default::default()
+        };
+        let c = Compiler::<M, f64>::from_discrete_str(text, options).unwrap();
+        let (n, np, _, nd, _, _, _) = c.get_dims();
+        let zeros = |lane_len: usize, nlanes: usize| {
+            let z = vec![0.0; lane_len * nlanes];
+            let s = Strided::new(&z, lane_len, pad);
+            (z, s)
+        };
+
+        let inputs = vals(np * nb);
+        let (mut data, mut data_s) = zeros(nd, nb);
+        c.set_inputs(&inputs, &mut data, 0);
+        c.set_inputs(Strided::new(&inputs, np, pad).get(), data_s.get_mut(), 0);
+        data_s.assert_lanes(&data);
+
+        let (mut yy, mut yy_s) = zeros(n, nb);
+        c.set_u0(&mut yy, &mut data);
+        c.set_u0(yy_s.get_mut(), data_s.get_mut());
+        yy_s.assert_lanes(&yy);
+
+        let yy = vals(n * nb);
+        let yy_s = Strided::new(&yy, n, pad);
+        let (mut rr, mut rr_s) = zeros(n, nb);
+        c.rhs(t, &yy, &mut data, &mut rr);
+        c.rhs(t, yy_s.get(), data_s.get_mut(), rr_s.get_mut());
+        rr_s.assert_lanes(&rr);
+        data_s.assert_lanes(&data);
+
+        // `nk` directions per batch lane, with `data` and `rr` contiguous
+        let seed = vals(n * nb * nk);
+        let seed_s = Strided::new(&seed, n, pad);
+        let (mut ddata, mut ddata_s) = zeros(nd, nb * nk);
+        let (mut drr, mut drr_s) = zeros(n, nb * nk);
+        c.rhs_grad(t, &yy, &seed, &mut data, &mut ddata, &rr, &mut drr);
+        c.rhs_grad(
+            t,
+            yy_s.get(),
+            seed_s.get(),
+            &mut data,
+            ddata_s.get_mut(),
+            &rr,
+            drr_s.get_mut(),
+        );
+        drr_s.assert_lanes(&drr);
+        ddata_s.assert_lanes(&ddata);
+
+        if !c.supports_reverse_autodiff() {
+            continue;
+        }
+        let (mut dyy, mut dyy_s) = zeros(n, nb * nk);
+        let (mut ddata, mut ddata_s) = zeros(nd, nb * nk);
+        let (mut drr, mut drr_s) = (seed, seed_s);
+        c.rhs_rgrad(t, &yy, &mut dyy, &mut data, &mut ddata, &rr, &mut drr);
+        c.rhs_rgrad(
+            t,
+            yy_s.get(),
+            dyy_s.get_mut(),
+            data_s.get_mut(),
+            ddata_s.get_mut(),
+            rr_s.get(),
+            drr_s.get_mut(),
+        );
+        assert!(dyy.iter().any(|x| *x != 0.0));
+        dyy_s.assert_lanes(&dyy);
+        ddata_s.assert_lanes(&ddata);
+    }
+}
+
+/// Mutable args can be read by a call, and used again after it.
+#[cfg(feature = "cranelift")]
+#[test]
+fn mutable_args_are_reused() {
+    type C = Compiler<diffsl::CraneliftJitModule, f64>;
+    fn slices(c: &C, y: &mut [f64], data: &mut [f64], rr: &mut [f64]) {
+        c.set_u0(&mut *y, &mut *data);
+        c.rhs(0.0, y, data, rr);
+    }
+    fn lanes(c: &C, mut y: LaneSliceMut<f64>, mut data: LaneSliceMut<f64>, rr: &mut Vec<f64>) {
+        c.set_u0(y.reborrow(), data.reborrow());
+        c.rhs(0.0, y, data, rr);
+    }
+    let c = C::from_discrete_str("u_i { x = 1, y = 2 } F_i { -u_i }", Default::default()).unwrap();
+    let (mut y, mut data, mut rr) = ([0.0; 2], c.get_new_data(), vec![0.0; 2]);
+    slices(&c, &mut y, &mut data, &mut rr);
+    assert_eq!(rr, [-1.0, -2.0]);
+    rr.fill(0.0);
+    lanes(&c, (&mut y).into(), (&mut data).into(), &mut rr);
+    assert_eq!(rr, [-1.0, -2.0]);
+}
+
+#[cfg(feature = "cranelift")]
+#[test]
+fn strided_lanes_cranelift() {
+    strided_lanes::<diffsl::CraneliftJitModule>();
+}
+
+#[cfg(feature = "llvm")]
+#[test]
+fn strided_lanes_llvm() {
+    strided_lanes::<diffsl::LlvmModule>();
 }
 
 #[allow(dead_code)]

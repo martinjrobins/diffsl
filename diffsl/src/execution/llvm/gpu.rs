@@ -8,64 +8,12 @@ use inkwell::values::{BasicMetadataValueEnum, FunctionValue, IntValue};
 use std::path::PathBuf;
 
 use super::CodeGen;
+use crate::execution::ptx::{is_unthreaded, KERNEL_FUNCTIONS};
 
 pub(crate) const NVPTX_TRIPLE: &str = "nvptx64-nvidia-cuda";
 
 /// The `PTX_Kernel` calling convention, which marks a kernel entry point.
 const PTX_KERNEL_CC: u32 = 71;
-
-/// The functions with a kernel, see [CodeGen::compile_kernel].
-pub(crate) const KERNEL_FUNCTIONS: &[&str] = &[
-    "set_u0",
-    "rhs",
-    "mass",
-    "calc_out",
-    "calc_stop",
-    "reset",
-    "set_inputs",
-    "get_inputs",
-    "set_u0_grad",
-    "rhs_grad",
-    "calc_out_grad",
-    "calc_stop_grad",
-    "reset_grad",
-    "set_inputs_grad",
-    "set_u0_rgrad",
-    "mass_rgrad",
-    "rhs_rgrad",
-    "calc_out_rgrad",
-    "calc_stop_rgrad",
-    "reset_rgrad",
-    "set_inputs_rgrad",
-    "set_u0_sgrad",
-    "rhs_sgrad",
-    "calc_out_sgrad",
-    "calc_stop_sgrad",
-    "reset_sgrad",
-    "rhs_srgrad",
-    "calc_out_srgrad",
-    "calc_stop_srgrad",
-    "reset_srgrad",
-    "set_u0_grad_grad",
-    "rhs_grad_grad",
-    "calc_out_grad_grad",
-    "calc_stop_grad_grad",
-    "reset_grad_grad",
-    "set_u0_rgrad_grad",
-    "rhs_rgrad_grad",
-    "calc_out_rgrad_grad",
-    "calc_stop_rgrad_grad",
-    "reset_rgrad_grad",
-    "rhs_srgrad_grad",
-    "calc_out_srgrad_grad",
-    "calc_stop_srgrad_grad",
-    "reset_srgrad_grad",
-];
-
-/// Functions with no `(thread_id, thread_dim)` args, run by one thread per lane.
-pub(crate) fn is_unthreaded(name: &str) -> bool {
-    name.starts_with("set_inputs") || name == "get_inputs"
-}
 
 /// Math functions that the NVPTX backend does not lower itself, which libdevice provides.
 const LIBDEVICE_FUNCTIONS: &[&str] = &[
@@ -298,8 +246,27 @@ impl<'ctx> CodeGen<'ctx> {
 mod tests {
     use crate::discretise::DiscreteModel;
     use crate::execution::llvm::codegen::LlvmModule;
+    use crate::execution::module::{CodegenModuleCompile, CodegenModuleEmit};
     use crate::execution::scalar::RealType;
     use crate::parser::parse_ds_string;
+
+    #[test]
+    fn to_object_of_an_nvptx_module_is_an_error() {
+        let text = "u_i { x = 1 } F_i { -u_i }";
+        let model = parse_ds_string(text).unwrap();
+        let model = DiscreteModel::build("ptx", &model).unwrap();
+        let triple = super::NVPTX_TRIPLE.parse().unwrap();
+        let module = LlvmModule::from_discrete_model(
+            &model,
+            Default::default(),
+            Some(triple),
+            RealType::F64,
+            Some(text),
+        )
+        .unwrap();
+        let err = module.to_object().unwrap_err().to_string();
+        assert!(err.contains("Failed to emit an object file"), "{err}");
+    }
 
     #[test]
     fn ptx_has_a_kernel_per_function() {

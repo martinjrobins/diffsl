@@ -14,7 +14,7 @@ pub mod utils;
 pub use execution::compiler::Compiler;
 #[cfg(feature = "cranelift")]
 pub use execution::cranelift::codegen::{CraneliftJitModule, CraneliftObjectModule};
-#[cfg(all(feature = "cuda", feature = "llvm"))]
+#[cfg(feature = "cuda")]
 pub use execution::cuda::{CudaCompiler, DeviceSlice};
 #[cfg(feature = "external")]
 pub use execution::external::ExternalModule;
@@ -26,6 +26,8 @@ pub use execution::module::{
     CodegenModule, CodegenModuleCompile, CodegenModuleEmit, CodegenModuleJit, CodegenModuleLink,
 };
 pub use execution::object::ObjectModule;
+#[cfg(any(feature = "llvm", feature = "cuda"))]
+pub use execution::ptx::PtxModule;
 
 #[cfg(feature = "inkwell-150")]
 extern crate llvm_sys_150 as llvm_sys;

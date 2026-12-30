@@ -37,7 +37,6 @@ fn write_fixture() {
     let model = parse_ds_string(text).unwrap();
     let model = DiscreteModel::build("fixture", &model).unwrap();
     let options = Default::default();
-    let ptx =
-        diffsl::LlvmModule::to_ptx(&model, options, RealType::F64, "sm_70", Some(text)).unwrap();
+    let ptx = diffsl::LlvmModule::to_ptx(&model, options, RealType::F64, Some(text)).unwrap();
     std::fs::write(FIXTURE, serde_json::to_string_pretty(&ptx).unwrap()).unwrap();
 }

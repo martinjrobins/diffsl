@@ -406,7 +406,10 @@ impl<T> JitFunctions<T> {
         ];
         for symbol in &required_symbols {
             if !symbol_map.contains_key(*symbol) {
-                return Err(anyhow!("Missing required symbol: {}", symbol));
+                return Err(anyhow!(
+                    "Missing required symbol: {}. If an older version of diffsl compiled the model, compile it again",
+                    symbol
+                ));
             }
         }
         let set_u0 = unsafe { std::mem::transmute::<*const u8, U0Func<T>>(symbol_map["set_u0"]) };

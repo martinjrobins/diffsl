@@ -281,8 +281,7 @@ mod tests {
         let model = DiscreteModel::build("ptx", &model).unwrap();
         for real_type in [RealType::F64, RealType::F32] {
             let ptx =
-                LlvmModule::to_ptx(&model, Default::default(), real_type, "sm_70", Some(text))
-                    .unwrap();
+                LlvmModule::to_ptx(&model, Default::default(), real_type, Some(text)).unwrap();
             for kernel in [
                 "rhs_kernel",
                 "rhs_grad_kernel",
@@ -294,6 +293,7 @@ mod tests {
                     "{kernel} missing"
                 );
             }
+            assert!(ptx.ptx.contains(".target sm_70"), "wrong architecture");
             assert!(ptx.ptx.contains("barrier.sync \t0;"), "no block barrier");
             assert!(!ptx.ptx.contains("__nv_"), "libdevice not linked");
             assert_eq!(ptx.dims.0, 2);

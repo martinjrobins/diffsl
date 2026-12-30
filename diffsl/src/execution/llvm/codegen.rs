@@ -420,8 +420,11 @@ impl CodegenModuleCompile for LlvmModule {
     }
 }
 
+/// The CUDA architecture of the PTX. It runs on this and all newer devices.
+const PTX_ARCH: &str = "sm_70";
+
 impl LlvmModule {
-    /// Compiles `model` to PTX for the CUDA architecture `arch` (e.g. `sm_80`).
+    /// Compiles `model` to PTX for all CUDA devices from `sm_70` on.
     ///
     /// Every function is threaded, the threads of a lane being threads of one block. Each
     /// function `f` has an entry point `f_kernel`, see [CodeGen] for its args.
@@ -429,10 +432,9 @@ impl LlvmModule {
         model: &DiscreteModel,
         options: CompilerOptions,
         real_type: RealType,
-        arch: &str,
         code: Option<&str>,
     ) -> Result<PtxModule> {
-        let module = Self::compile(model, options, None, real_type, code, Some(arch))?;
+        let module = Self::compile(model, options, None, real_type, code, Some(PTX_ARCH))?;
         let buffer = module
             .machine
             .write_to_memory_buffer(module.codegen().module(), FileType::Assembly)

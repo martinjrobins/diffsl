@@ -1387,6 +1387,8 @@ impl<'ctx> CodeGen<'ctx> {
                 true,
             );
             function.set_subprogram(func_scope);
+            // replaces temporary metadata, which the verifier of LLVM 15 and 16 rejects
+            dibuilder.finalize();
         }
         self.functions.insert(name.to_owned(), function);
         function

@@ -1156,23 +1156,17 @@ impl CodegenModuleCompile for CraneliftModule<JITModule> {
             );
         }
         for i in 0..crate::execution::functions::INTERP1D_FUNCTIONS.len() {
-            let (f_name, f_ptr, df_ptr) = match real_type {
+            let (f_name, f_ptr) = match real_type {
                 RealType::F32 => (
                     crate::execution::functions::INTERP1D_FUNCTIONS_F32[i].0,
                     crate::execution::functions::INTERP1D_FUNCTIONS_F32[i].1 as *const u8,
-                    crate::execution::functions::INTERP1D_FUNCTIONS_F32[i].2 as *const u8,
                 ),
                 RealType::F64 => (
                     crate::execution::functions::INTERP1D_FUNCTIONS_F64[i].0,
                     crate::execution::functions::INTERP1D_FUNCTIONS_F64[i].1 as *const u8,
-                    crate::execution::functions::INTERP1D_FUNCTIONS_F64[i].2 as *const u8,
                 ),
             };
             builder.symbol(f_name, f_ptr);
-            builder.symbol(
-                CraneliftCodeGen::<JITModule>::get_function_name(f_name, true),
-                df_ptr,
-            );
         }
         for i in 0..crate::execution::functions::PIECEWISE_FUNCTIONS.len() {
             let (f_name, f_ptr, df_ptr) = match real_type {
@@ -1617,101 +1611,91 @@ impl<'ctx, M: Module> CraneliftCodeGen<'ctx, M> {
             .get_interp1d_info(span.as_ref(), hash_key)
             .ok_or_else(|| anyhow!("interp1d: no precomputed data for this call"))?;
 
-        let n = info.n;
-
+        let (n, x_offset, dx) = (info.n, info.x_offset, info.dx);
+        let y_blk = info.y_blk.clone();
         let is_tangent = call.is_tangent;
-        let (q_idx, dq_idx) = if is_tangent { (4, 5) } else { (2, usize::MAX) };
+        let q_idx = if is_tangent { 4 } else { 2 };
+        let x_first = self.layout.constants()[x_offset];
+        let x_last = self.layout.constants()[x_offset + n - 1];
 
-        let q = self.jit_compile_expr(name, &call.args[q_idx], index, elmt, expr_index)?;
+        let q_raw = self.jit_compile_expr(name, &call.args[q_idx], index, elmt, expr_index)?;
+        let x_first = self.fconst(x_first);
+        let x_last = self.fconst(x_last);
+        let q = self.builder.ins().fmin(q_raw, x_last);
+        let q = self.builder.ins().fmax(q, x_first);
 
-        if let Some(dx) = info.dx {
-            // --- uniform path ---
-            let constants_slice = self.layout.constants();
-            let x_first = self.fconst(constants_slice[info.x_offset]);
-            let x_last = self.fconst(constants_slice[info.x_offset + n - 1]);
-            let q = self.builder.ins().fmin(q, x_last);
-            let q = self.builder.ins().fmax(q, x_first);
-
-            let dx_val = self.fconst(dx);
-            let slope_uniform = self
-                .fconst((constants_slice[info.y_offset + 1] - constants_slice[info.y_offset]) / dx);
-
-            let q_minus_x0 = self.builder.ins().fsub(q, x_first);
-            let k_float = self.builder.ins().fdiv(q_minus_x0, dx_val);
-            let k = self.builder.ins().fcvt_to_sint_sat(self.int_type, k_float);
-
-            let zero = self.builder.ins().iconst(self.int_type, 0);
+        // bracket index k, position t in the bracket and width of the bracket
+        let (k, t, width) = if let Some(dx) = dx {
+            let width = self.fconst(dx);
+            let dq = self.builder.ins().fsub(q, x_first);
+            let kf = self.builder.ins().fdiv(dq, width);
+            let k = self.builder.ins().fcvt_to_sint_sat(self.int_type, kf);
             let nm2 = self.builder.ins().iconst(self.int_type, (n - 2) as i64);
-            let cond_lt = self.builder.ins().icmp(IntCC::SignedLessThan, k, zero);
-            let k = self.builder.ins().select(cond_lt, zero, k);
-            let cond_gt = self.builder.ins().icmp(IntCC::SignedGreaterThan, k, nm2);
-            let k = self.builder.ins().select(cond_gt, nm2, k);
-
-            if is_tangent {
-                let dq =
-                    self.jit_compile_expr(name, &call.args[dq_idx], index, elmt, expr_index)?;
-                return Ok(self.builder.ins().fmul(dq, slope_uniform));
-            }
-
-            let constants_ptr = self
+            let k = self.builder.ins().smin(k, nm2);
+            let kf2 = self.builder.ins().fcvt_from_sint(self.real_type, k);
+            (k, self.builder.ins().fsub(kf, kf2), width)
+        } else {
+            let function = self
+                .get_function("interp1d_index", false)
+                .ok_or_else(|| anyhow!("interp1d_index not found"))?;
+            let ptr = self
                 .builder
                 .ins()
                 .global_value(self.real_ptr_type, self.constants);
-            let y_off = self
+            let x_off = self.builder.ins().iconst(self.int_type, x_offset as i64);
+            let n_val = self.builder.ins().iconst(self.int_type, n as i64);
+            let inst = self.builder.ins().call(function, &[ptr, x_off, n_val, q]);
+            let k = self.builder.inst_results(inst)[0];
+            let xk_off = self.builder.ins().iadd(x_off, k);
+            let xk_ptr = self.ptr_add_offset(self.real_type, ptr, xk_off);
+            let bytes = self.real_type.bytes() as i32;
+            let xk = self
                 .builder
                 .ins()
-                .iconst(self.int_type, info.y_offset as i64);
-            let yk_off = self.builder.ins().iadd(y_off, k);
-            let one = self.builder.ins().iconst(self.int_type, 1);
-            let yk1_off = self.builder.ins().iadd(yk_off, one);
+                .load(self.real_type, self.mem_flags, xk_ptr, 0);
+            let xk1 = self
+                .builder
+                .ins()
+                .load(self.real_type, self.mem_flags, xk_ptr, bytes);
+            let width = self.builder.ins().fsub(xk1, xk);
+            let dq = self.builder.ins().fsub(q, xk);
+            (k, self.builder.ins().fdiv(dq, width), width)
+        };
+        let one = self.builder.ins().iconst(self.int_type, 1);
+        let k1 = self.builder.ins().iadd(k, one);
 
-            let yk_ptr = self.ptr_add_offset(self.real_type, constants_ptr, yk_off);
-            let yk1_ptr = self.ptr_add_offset(self.real_type, constants_ptr, yk1_off);
-            let yk = self
-                .builder
-                .ins()
-                .load(self.real_type, self.mem_flags, yk_ptr, 0);
-            let yk1 = self
-                .builder
-                .ins()
-                .load(self.real_type, self.mem_flags, yk1_ptr, 0);
-
-            let k_float2 = self.builder.ins().fcvt_from_sint(self.real_type, k);
-            let t = self.builder.ins().fsub(k_float, k_float2);
-            let dy = self.builder.ins().fsub(yk1, yk);
-            let tdy = self.builder.ins().fmul(t, dy);
-            return Ok(self.builder.ins().fadd(yk, tdy));
+        // y is an expression over its own 1D index, so compile it at k and k + 1
+        let ends = |codegen: &mut Self, arg: usize| -> Result<(Value, Value)> {
+            let yk = codegen.jit_compile_expr(name, &call.args[arg], &[k], &y_blk, k)?;
+            let yk1 = codegen.jit_compile_expr(name, &call.args[arg], &[k1], &y_blk, k1)?;
+            Ok((yk, codegen.builder.ins().fsub(yk1, yk)))
+        };
+        // the interpolation is linear in y, so its tangent is the interpolation of dy
+        let (yk, dy) = ends(self, if is_tangent { 3 } else { 1 })?;
+        let tdy = self.builder.ins().fmul(t, dy);
+        let from_y = self.builder.ins().fadd(yk, tdy);
+        // the query does not have a tangent if it is for example `t`
+        if !is_tangent || call.args[5].is_zero() {
+            return Ok(from_y);
         }
 
-        // --- non-uniform path: call interp1d_impl ---
-        let function = self
-            .get_function("interp1d_impl", is_tangent)
-            .ok_or_else(|| anyhow!("interp1d_impl not found"))?;
-
-        let constants_ptr = self
+        let (_, dy) = ends(self, 2)?;
+        let dq = self.jit_compile_expr(name, &call.args[5], index, elmt, expr_index)?;
+        let slope = self.builder.ins().fdiv(dy, width);
+        let dq_slope = self.builder.ins().fmul(dq, slope);
+        // the query is clamped, thus it has no effect outside the table
+        let above = self
             .builder
             .ins()
-            .global_value(self.real_ptr_type, self.constants);
-
-        let x_off = self
+            .fcmp(FloatCC::GreaterThanOrEqual, q_raw, x_last);
+        let below = self
             .builder
             .ins()
-            .iconst(self.int_type, info.x_offset as i64);
-        let y_off = self
-            .builder
-            .ins()
-            .iconst(self.int_type, info.y_offset as i64);
-        let n_val = self.builder.ins().iconst(self.int_type, info.n as i64);
-
-        let mut args = vec![constants_ptr, x_off, y_off, n_val, q];
-        if is_tangent {
-            let dq = self.jit_compile_expr(name, &call.args[dq_idx], index, elmt, expr_index)?;
-            args.push(dq);
-        }
-
-        let call_inst = self.builder.ins().call(function, &args);
-        let ret_value = self.builder.inst_results(call_inst)[0];
-        Ok(ret_value)
+            .fcmp(FloatCC::LessThanOrEqual, q_raw, x_first);
+        let outside = self.builder.ins().bor(above, below);
+        let zero = self.fconst(0.0);
+        let from_q = self.builder.ins().select(outside, zero, dq_slope);
+        Ok(self.builder.ins().fadd(from_y, from_q))
     }
 
     fn jit_compile_piecewise(
@@ -1819,15 +1803,13 @@ impl<'ctx, M: Module> CraneliftCodeGen<'ctx, M> {
                 match crate::execution::functions::function_num_args(base_name, is_tangent) {
                     Some(num_args) => {
                         let mut sig = self.module.make_signature();
-                        if base_name == "interp1d_impl" {
+                        let mut return_type = self.real_type;
+                        if base_name == "interp1d_index" {
+                            return_type = self.int_type;
                             sig.params.push(AbiParam::new(self.real_ptr_type));
                             sig.params.push(AbiParam::new(self.int_type));
                             sig.params.push(AbiParam::new(self.int_type));
-                            sig.params.push(AbiParam::new(self.int_type));
                             sig.params.push(AbiParam::new(self.real_type));
-                            if is_tangent {
-                                sig.params.push(AbiParam::new(self.real_type));
-                            }
                         } else if base_name == "piecewise_impl" {
                             sig.params.push(AbiParam::new(self.real_ptr_type));
                             sig.params.push(AbiParam::new(self.int_type));
@@ -1836,7 +1818,7 @@ impl<'ctx, M: Module> CraneliftCodeGen<'ctx, M> {
                                 sig.params.push(AbiParam::new(self.real_type));
                             }
                         }
-                        sig.returns.push(AbiParam::new(self.real_type));
+                        sig.returns.push(AbiParam::new(return_type));
                         let callee = self
                             .module
                             .declare_function(name.as_str(), Linkage::Import, &sig)

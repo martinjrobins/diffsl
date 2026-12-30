@@ -788,47 +788,59 @@ impl<'a> Ast<'a> {
         }
     }
 
+    /// True if this is the number zero, or a call argument with this value
+    #[cfg(feature = "cranelift")]
+    pub(crate) fn is_zero(&self) -> bool {
+        match &self.kind {
+            AstKind::CallArg(arg) => arg.expression.is_zero(),
+            AstKind::Number(value) => *value == 0.0,
+            _ => false,
+        }
+    }
+
     pub fn get_dependents(&self) -> HashSet<&'a str> {
         let mut deps = HashSet::new();
-        self.collect_deps(&mut deps);
+        self.collect_deps(&mut deps, true);
         deps.into_iter().map(|(name, _)| name).collect()
     }
 
+    /// Does not include the tables of interp1d, which have their own index
     pub fn get_dependents_with_indices(&self) -> HashSet<(&'a str, Vec<char>)> {
         let mut deps = HashSet::new();
-        self.collect_deps(&mut deps);
+        self.collect_deps(&mut deps, false);
         deps
     }
 
-    fn collect_deps(&self, deps: &mut HashSet<(&'a str, Vec<char>)>) {
+    fn collect_deps(&self, deps: &mut HashSet<(&'a str, Vec<char>)>, with_tables: bool) {
         match &self.kind {
             AstKind::Equation(eqn) => {
-                eqn.lhs.collect_deps(deps);
-                eqn.rhs.collect_deps(deps);
+                eqn.lhs.collect_deps(deps, with_tables);
+                eqn.rhs.collect_deps(deps, with_tables);
             }
             AstKind::RateEquation(eqn) => {
                 deps.insert((eqn.name, Vec::new()));
-                eqn.rhs.collect_deps(deps);
+                eqn.rhs.collect_deps(deps, with_tables);
             }
             AstKind::Binop(binop) => {
-                binop.left.collect_deps(deps);
-                binop.right.collect_deps(deps);
+                binop.left.collect_deps(deps, with_tables);
+                binop.right.collect_deps(deps, with_tables);
             }
             AstKind::Monop(monop) => {
-                monop.child.collect_deps(deps);
+                monop.child.collect_deps(deps, with_tables);
             }
             AstKind::Call(call) => {
-                let mut arg = call.args.iter();
-                // don't count the first argument of sum as a dependency
-                if call.fn_name == "sum" {
-                    arg.next();
-                }
-                for c in arg {
-                    c.collect_deps(deps);
+                let n_skip = match call.fn_name {
+                    // don't count the first argument of sum as a dependency
+                    "sum" => 1,
+                    "interp1d" if !with_tables => 2,
+                    _ => 0,
+                };
+                for c in call.args.iter().skip(n_skip) {
+                    c.collect_deps(deps, with_tables);
                 }
             }
             AstKind::CallArg(arg) => {
-                arg.expression.collect_deps(deps);
+                arg.expression.collect_deps(deps, with_tables);
             }
             AstKind::SparseImport(_) => (),
             AstKind::Name(Name {
@@ -839,30 +851,30 @@ impl<'a> Ast<'a> {
             }) => {
                 deps.insert((*found_name, indices.clone()));
                 if let Some(indice) = indice {
-                    indice.collect_deps(deps);
+                    indice.collect_deps(deps, with_tables);
                 }
             }
             AstKind::NamedGradient(gradient) => {
-                gradient.gradient_of.collect_deps(deps);
+                gradient.gradient_of.collect_deps(deps, with_tables);
             }
             AstKind::Index(index) => {
-                index.left.collect_deps(deps);
-                index.right.collect_deps(deps);
+                index.left.collect_deps(deps, with_tables);
+                index.right.collect_deps(deps, with_tables);
             }
             AstKind::Slice(slice) => {
-                slice.lower.collect_deps(deps);
-                slice.upper.collect_deps(deps);
+                slice.lower.collect_deps(deps, with_tables);
+                slice.upper.collect_deps(deps, with_tables);
             }
             AstKind::Tensor(tensor) => {
                 for elmt in &tensor.elmts {
-                    elmt.collect_deps(deps);
+                    elmt.collect_deps(deps, with_tables);
                 }
             }
             AstKind::TensorElmt(elmt) => {
                 if let Some(indices) = &elmt.indices {
-                    indices.collect_deps(deps);
+                    indices.collect_deps(deps, with_tables);
                 }
-                elmt.expr.collect_deps(deps);
+                elmt.expr.collect_deps(deps, with_tables);
             }
             AstKind::DsModel(_m) => (),
             AstKind::Number(_) => (),
@@ -877,13 +889,13 @@ impl<'a> Ast<'a> {
             AstKind::Assignment(_) => (),
             AstKind::Vector(vector) => {
                 for item in &vector.data {
-                    item.collect_deps(deps);
+                    item.collect_deps(deps, with_tables);
                 }
             }
             AstKind::Indice(indice) => {
-                indice.first.collect_deps(deps);
+                indice.first.collect_deps(deps, with_tables);
                 if let Some(last) = &indice.last {
-                    last.collect_deps(deps);
+                    last.collect_deps(deps, with_tables);
                 }
             }
         }

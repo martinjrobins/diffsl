@@ -546,6 +546,14 @@ impl Layout {
         self.rank() == 0
     }
 
+    /// Every element of this dense layout depends on all the dependencies of `table`.
+    pub(crate) fn add_table_deps(&mut self, table: &Layout) {
+        let all: Vec<Index> = self.indices().collect();
+        let (state, input) = table.remap_self_dependencies(|_| all.clone());
+        self.state_deps = Self::merge_deps(mem::take(&mut self.state_deps), state);
+        self.input_deps = Self::merge_deps(mem::take(&mut self.input_deps), input);
+    }
+
     pub fn to_dense(&mut self) {
         if self.is_dense() {
             return;

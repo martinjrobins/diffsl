@@ -27,8 +27,10 @@ use super::{Translation, TranslationFrom};
 #[derive(Debug, Clone)]
 pub struct Interp1dInfo {
     pub x_offset: usize,
-    pub y_offset: usize,
     pub n: usize,
+    /// The block in which to compile the y expression, only its layout is used. Layouts are compared
+    /// by pointer, thus the binary layouts of y are found only with this block.
+    pub y_blk: TensorBlock<'static>,
     /// If the x values are uniformly spaced, this is the increment.
     pub dx: Option<f64>,
     /// Hash of the Call AST for fallback lookup when span is unavailable.
@@ -142,32 +144,13 @@ impl DataLayout {
                     let tensor_layout = layout_map.get(tensor_name).unwrap();
                     if tensor_layout != blk.expr_layout() {
                         let permutation = Self::permutation(blk, &tensor_indices, tensor_layout);
-                        if !binary_layout_index_map.contains_key(&(
-                            tensor_layout.clone(),
-                            blk.expr_layout().clone(),
-                            permutation.clone(),
-                        )) {
-                            let blayout = tensor_layout
-                                .to_binary_data_layout(blk.expr_layout(), &permutation);
-                            if !blayout.is_empty() {
-                                debug!(
-                                    "adding binary layout from {} to {} with permutation {:?}: {:?}",
-                                    tensor_name,
-                                    blk.name().unwrap_or(tensor.name()),
-                                    permutation,
-                                    blayout
-                                );
-                                binary_layout_index_map.insert(
-                                    (
-                                        tensor_layout.clone(),
-                                        blk.expr_layout().clone(),
-                                        permutation,
-                                    ),
-                                    indices.len(),
-                                );
-                                indices.extend(blayout);
-                            }
-                        }
+                        Self::add_binary_layout(
+                            &mut binary_layout_index_map,
+                            &mut indices,
+                            tensor_layout,
+                            blk.expr_layout(),
+                            permutation,
+                        );
                     }
                 }
 
@@ -284,14 +267,61 @@ impl DataLayout {
         }
     }
 
-    fn evaluate_interp1d_arg(&self, arg: &Ast) -> Vec<f64> {
-        // determine the length n from the expression's dependent constant tensors
-        let deps = arg.get_dependents();
-        let n = deps
-            .iter()
-            .find_map(|name| self.data_length_map.get(*name).copied())
-            .unwrap_or_else(|| panic!("interp1d: cannot determine length of arg"));
+    /// The length of a 1D table expression, scalars have a length of 1
+    fn interp1d_arg_len(&self, arg: &Ast) -> usize {
+        match &arg.kind {
+            AstKind::Name(name) if name.indices.is_empty() => 1,
+            AstKind::Name(name) => match name.indice.as_ref().and_then(|i| i.kind.as_indice()) {
+                Some(indice) => indice.last.as_ref().map_or(1, |last| {
+                    let first = Self::evaluate_constant_integer_expr(&indice.first);
+                    (Self::evaluate_constant_integer_expr(last) - first) as usize
+                }),
+                None => self.layout_map[name.name].shape()[0],
+            },
+            AstKind::Binop(binop) => self
+                .interp1d_arg_len(&binop.left)
+                .max(self.interp1d_arg_len(&binop.right)),
+            AstKind::Monop(monop) => self.interp1d_arg_len(&monop.child),
+            AstKind::CallArg(arg) => self.interp1d_arg_len(&arg.expression),
+            // a nested interp1d has the shape of its query
+            AstKind::Call(call) if call.fn_name == "interp1d" => {
+                self.interp1d_arg_len(&call.args[2])
+            }
+            AstKind::Call(call) => call
+                .args
+                .iter()
+                .map(|arg| self.interp1d_arg_len(arg))
+                .max()
+                .unwrap_or(1),
+            _ => 1,
+        }
+    }
 
+    fn add_binary_layout(
+        index_map: &mut HashMap<(ArcLayout, ArcLayout, Vec<usize>), usize>,
+        indices: &mut Vec<i32>,
+        from: &ArcLayout,
+        to: &ArcLayout,
+        permutation: Vec<usize>,
+    ) {
+        let key = (from.clone(), to.clone(), permutation);
+        if index_map.contains_key(&key) {
+            return;
+        }
+        let binary_layout = from.to_binary_data_layout(to, &key.2);
+        if !binary_layout.is_empty() {
+            debug!(
+                "adding binary layout from {} to {} with permutation {:?}: {binary_layout:?}",
+                from.as_ref(),
+                to.as_ref(),
+                key.2
+            );
+            index_map.insert(key, indices.len());
+            indices.extend(binary_layout);
+        }
+    }
+
+    fn evaluate_interp1d_arg(&self, arg: &Ast, n: usize) -> Vec<f64> {
         // clone the arg so we can own it in a TensorBlock
         let expr = arg.clone();
         let blk = TensorBlock::new_dense_vector(None, 0, n, expr);
@@ -311,16 +341,8 @@ impl DataLayout {
         for tensor in model.all_tensors() {
             for blk in tensor.elmts() {
                 Self::find_interp1d_calls(blk.expr(), &mut |call, span| {
-                    let x_vals = self.evaluate_interp1d_arg(&call.args[0]);
-                    let y_vals = self.evaluate_interp1d_arg(&call.args[1]);
-
-                    if x_vals.len() != y_vals.len() {
-                        errors.push(ValidationError::new(
-                            "interp1d: x and y must have the same length".to_string(),
-                            span,
-                        ));
-                        return;
-                    }
+                    let n = self.interp1d_arg_len(&call.args[0]);
+                    let x_vals = self.evaluate_interp1d_arg(&call.args[0], n);
                     if let Some(w) = x_vals.windows(2).find(|w| w[0] >= w[1]) {
                         errors.push(ValidationError::new(
                             format!(
@@ -332,23 +354,26 @@ impl DataLayout {
                         return;
                     }
 
-                    let dx = if x_vals.len() >= 2 {
-                        let d = x_vals[1] - x_vals[0];
-                        let tol = 1e-12 * d.abs().max(1.0);
-                        if x_vals.windows(2).all(|w| (w[1] - w[0] - d).abs() < tol) {
-                            Some(d)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
+                    let d = x_vals[1] - x_vals[0];
+                    let tol = 1e-12 * d.abs().max(1.0);
+                    let is_uniform = x_vals.windows(2).all(|w| (w[1] - w[0] - d).abs() < tol);
+                    let dx = is_uniform.then_some(d);
 
-                    let n = x_vals.len();
                     let x_offset = self.constants.len();
                     self.constants.extend_from_slice(&x_vals);
-                    let y_offset = self.constants.len();
-                    self.constants.extend_from_slice(&y_vals);
+                    let y_blk = TensorBlock::new_dense_vector(None, 0, n, Ast::new_number(0.0));
+                    for (name, indices) in call.args[1].get_dependents_with_indices() {
+                        let Some(layout) = self.layout_map.get(name) else {
+                            continue;
+                        };
+                        Self::add_binary_layout(
+                            &mut self.binary_layout_index_map,
+                            &mut self.indices,
+                            layout,
+                            y_blk.expr_layout(),
+                            Self::permutation(&y_blk, &indices, layout),
+                        );
+                    }
 
                     // deterministic hash from the call args (x, y, q)
                     // — must match codegen; only hash base args, never the full Call
@@ -360,8 +385,8 @@ impl DataLayout {
 
                     let info = Interp1dInfo {
                         x_offset,
-                        y_offset,
                         n,
+                        y_blk,
                         dx,
                         hash_key,
                     };
@@ -501,9 +526,9 @@ impl DataLayout {
             }
             AstKind::Call(call) if call.fn_name == "interp1d" => {
                 let q = self.evaluate_constant_expr(&call.args[2], blk, expr_index, index);
-                let x_vals = self.evaluate_interp1d_arg(&call.args[0]);
-                let y_vals = self.evaluate_interp1d_arg(&call.args[1]);
-                let n = x_vals.len();
+                let n = self.interp1d_arg_len(&call.args[0]);
+                let x_vals = self.evaluate_interp1d_arg(&call.args[0], n);
+                let y_vals = self.evaluate_interp1d_arg(&call.args[1], n);
                 let qc = q.clamp(x_vals[0], x_vals[n - 1]);
                 let mut lo = 0usize;
                 let mut hi = n - 1;

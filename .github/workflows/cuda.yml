@@ -1,0 +1,72 @@
+name: CUDA
+
+# The GPU tests run on an AWS CodeBuild runner. The label of the runner is
+# `codebuild-<CodeBuild project>-<run id>-<run attempt>`, and the project must have this
+# repository as its source, with a webhook for `WORKFLOW_JOB_QUEUED` events.
+#
+# They are in their own workflow, so that `cuda-retry.yml` can cancel and rerun them without
+# touching the other CI jobs.
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_HOME: ${{ github.workspace }}/.cargo
+  RUSTFLAGS: -D warnings -A unused-imports
+  RUST_BACKTRACE: full
+
+jobs:
+  gpu-tests:
+    name: CUDA Tests - Ubuntu - stable
+    # not for pull requests from forks, whose code would run in the AWS account
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on:
+      - codebuild-diffsl-${{ github.run_id }}-${{ github.run_attempt }}
+    timeout-minutes: 120
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: 'true'
+    - uses: actions/cache@v4
+      with:
+        path: |
+          ${{ env.CARGO_HOME }}
+          target
+        key: cuda-tests-${{ runner.os }}-${{ hashFiles('**/Cargo.toml') }}
+        restore-keys: cuda-tests-${{ runner.os }}-
+    - name: Set up Rust
+      uses: actions-rust-lang/setup-rust-toolchain@v1
+      with:
+        components: clippy
+        cache: false
+        rustflags: ${{ env.RUSTFLAGS }}
+    - name: Rust version
+      run: rustc -Vv
+    - name: Check GPU driver version
+      run: nvidia-smi
+    - uses: Jimver/cuda-toolkit@v0.2.36
+      with:
+        cuda: "11.8.0"
+    # before LLVM is installed: a saved PTX module must load without it
+    - name: Load a saved PTX module, without LLVM
+      run: cargo test --verbose --features cuda --test cuda_load
+    - name: Install LLVM and Clang
+      uses: KyleMayes/install-llvm-action@v2
+      with:
+        version: "17.0"
+    - name: Install dependencies
+      run: |
+        echo "LLVM_SYS_170_DIR=${LLVM_PATH}" >> $GITHUB_ENV
+        sudo apt-get update
+        sudo apt-get install -y cmake
+    - name: Run tests
+      run: cargo test --verbose --features "llvm17-0 cuda rayon cranelift"
+    - name: Run Clippy
+      run: cargo clippy --verbose --features "llvm17-0 cuda rayon cranelift"

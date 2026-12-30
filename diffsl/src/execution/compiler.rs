@@ -6,7 +6,7 @@ use super::{
         JitFunctions, JitGetTensorFunctions, JitGradFunctions, JitGradGradFunctions,
         JitGradRFunctions, JitRevGradGradFunctions, JitSensGradFunctions, JitSensRevGradFunctions,
     },
-    lanes::{LaneArg, Lanes, SendPtrs},
+    lanes::{LaneArg, LaneSlice, LaneSliceMut, Lanes, SendPtrs},
     module::{CodegenModule, CodegenModuleCompile, CodegenModuleJit, CodegenModuleLink},
 };
 use crate::{discretise::DiscreteModel, execution::scalar::Scalar, parser::parse_ds_string};
@@ -17,6 +17,11 @@ use rayon::{ThreadPool, ThreadPoolBuilder};
 use uid::Id;
 
 /// Compiled functions of a model, and their derivatives.
+///
+/// The functions that take [LaneSlice] and [LaneSliceMut] args run over batch lanes, see
+/// [crate::execution::lanes]. Pass slices, or strided lanes if there is padding between them.
+/// A call moves a `&mut [T]` variable: pass `&mut *data` to use it again after the call, and
+/// [LaneSliceMut::reborrow] for a [LaneSliceMut].
 ///
 /// All functions store the computed tensors of the model in the `data` arg. When the inputs or the
 /// model index change, call [Compiler::set_inputs] and then [Compiler::set_u0] on `data`:
@@ -410,35 +415,92 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         f(0, 1);
     }
 
-    fn arg<'a>(&self, arg: &'a [T], kind: ArgKind, name: &'static str) -> LaneArg<'a, T> {
-        let lane_len = match kind {
+    fn lane_len(&self, kind: ArgKind) -> usize {
+        match kind {
             ArgKind::State => self.number_of_states,
             ArgKind::Stop => self.number_of_stop,
             ArgKind::Out => self.number_of_outputs,
             ArgKind::Data => self.data_size,
             ArgKind::Inputs => self.number_of_parameters,
-        };
-        LaneArg::new(arg, lane_len, name)
+        }
     }
 
-    fn state<'a>(&self, arg: &'a [T], name: &'static str) -> LaneArg<'a, T> {
+    fn arg<'a>(
+        &self,
+        arg: impl Into<LaneSlice<'a, T>>,
+        kind: ArgKind,
+        name: &'static str,
+    ) -> LaneArg<'a, T> {
+        LaneArg::new(arg.into(), self.lane_len(kind), name)
+    }
+
+    fn arg_mut<'a>(
+        &self,
+        arg: impl Into<LaneSliceMut<'a, T>>,
+        kind: ArgKind,
+        name: &'static str,
+    ) -> LaneArg<'a, T> {
+        LaneArg::new_mut(arg.into(), self.lane_len(kind), name)
+    }
+
+    fn state<'a>(&self, arg: impl Into<LaneSlice<'a, T>>, name: &'static str) -> LaneArg<'a, T> {
         self.arg(arg, ArgKind::State, name)
     }
 
-    fn stop<'a>(&self, arg: &'a [T], name: &'static str) -> LaneArg<'a, T> {
+    fn state_mut<'a>(
+        &self,
+        arg: impl Into<LaneSliceMut<'a, T>>,
+        name: &'static str,
+    ) -> LaneArg<'a, T> {
+        self.arg_mut(arg, ArgKind::State, name)
+    }
+
+    fn stop<'a>(&self, arg: impl Into<LaneSlice<'a, T>>, name: &'static str) -> LaneArg<'a, T> {
         self.arg(arg, ArgKind::Stop, name)
     }
 
-    fn out<'a>(&self, arg: &'a [T], name: &'static str) -> LaneArg<'a, T> {
+    fn stop_mut<'a>(
+        &self,
+        arg: impl Into<LaneSliceMut<'a, T>>,
+        name: &'static str,
+    ) -> LaneArg<'a, T> {
+        self.arg_mut(arg, ArgKind::Stop, name)
+    }
+
+    fn out<'a>(&self, arg: impl Into<LaneSlice<'a, T>>, name: &'static str) -> LaneArg<'a, T> {
         self.arg(arg, ArgKind::Out, name)
     }
 
-    fn data<'a>(&self, arg: &'a [T], name: &'static str) -> LaneArg<'a, T> {
+    fn out_mut<'a>(
+        &self,
+        arg: impl Into<LaneSliceMut<'a, T>>,
+        name: &'static str,
+    ) -> LaneArg<'a, T> {
+        self.arg_mut(arg, ArgKind::Out, name)
+    }
+
+    fn data<'a>(&self, arg: impl Into<LaneSlice<'a, T>>, name: &'static str) -> LaneArg<'a, T> {
         self.arg(arg, ArgKind::Data, name)
     }
 
-    fn inputs<'a>(&self, arg: &'a [T], name: &'static str) -> LaneArg<'a, T> {
+    fn data_mut<'a>(
+        &self,
+        arg: impl Into<LaneSliceMut<'a, T>>,
+        name: &'static str,
+    ) -> LaneArg<'a, T> {
+        self.arg_mut(arg, ArgKind::Data, name)
+    }
+
+    fn inputs<'a>(&self, arg: impl Into<LaneSlice<'a, T>>, name: &'static str) -> LaneArg<'a, T> {
         self.arg(arg, ArgKind::Inputs, name)
+    }
+
+    fn inputs_mut<'a>(
+        &self,
+        arg: impl Into<LaneSliceMut<'a, T>>,
+        name: &'static str,
+    ) -> LaneArg<'a, T> {
+        self.arg_mut(arg, ArgKind::Inputs, name)
     }
 
     /// Calls `f` once per batch lane with each arg's pointer at the lane that feeds it (see
@@ -451,18 +513,26 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         threaded: bool,
         f: impl Fn([*mut T; N], u32, u32) + Sync + Send,
     ) {
-        let lanes = Lanes::new(&args.map(|a| a.shape()));
         let base = SendPtrs(args.map(|a| a.ptr));
-        let run_lane = |l: usize, threaded: bool| {
-            let base = base.get();
-            let ptrs = SendPtrs(std::array::from_fn(|i| unsafe {
-                base[i].add(lanes.offset(i, l))
-            }));
+        let run = |ptrs: SendPtrs<T, N>, threaded: bool| {
             if threaded {
                 self.with_threading(|i, dim| f(ptrs.get(), i, dim));
             } else {
                 f(ptrs.get(), 0, 1);
             }
+        };
+        // the lane arithmetic below costs more than a call of a small model
+        if args.iter().all(|a| a.shape().is_one_lane()) {
+            run(base, threaded);
+            return;
+        }
+        let lanes = Lanes::new(&args.map(|a| a.shape()));
+        let run_lane = |l: usize, threaded: bool| {
+            let base = base.get();
+            let ptrs = SendPtrs(std::array::from_fn(|i| unsafe {
+                base[i].add(lanes.offset(i, l))
+            }));
+            run(ptrs, threaded);
         };
         #[cfg(feature = "rayon")]
         {
@@ -538,23 +608,30 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         }
     }
 
-    pub fn set_u0(&self, yy: &mut [T], data: &mut [T]) {
+    pub fn set_u0<'a>(
+        &self,
+        yy: impl Into<LaneSliceMut<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+    ) {
         let f = self.jit_functions.set_u0;
-        let args = [
-            self.state(yy, "yy").mutable(),
-            self.data(data, "data").mutable(),
-        ];
+        let args = [self.state_mut(yy, "yy"), self.data_mut(data, "data")];
         self.for_each_lane(args, true, |p, i, dim| unsafe { f(p[0], p[1], i, dim) });
     }
 
     /// Writes the computed tensors to `data`, see [Compiler].
-    pub fn set_u0_sgrad(&self, yy: &[T], dyy: &mut [T], data: &mut [T], ddata: &mut [T]) {
+    pub fn set_u0_sgrad<'a>(
+        &self,
+        yy: impl Into<LaneSlice<'a, T>>,
+        dyy: impl Into<LaneSliceMut<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+    ) {
         let f = self.sens_grad().set_u0_sgrad;
         let args = [
             self.state(yy, "yy"),
-            self.state(dyy, "dyy").mutable(),
-            self.data(data, "data").mutable(),
-            self.data(ddata, "ddata").mutable(),
+            self.state_mut(dyy, "dyy"),
+            self.data_mut(data, "data"),
+            self.data_mut(ddata, "ddata"),
         ];
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(p[0], p[1], p[2], p[3], i, dim)
@@ -562,13 +639,19 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     }
 
     /// Writes the computed tensors to `data`, see [Compiler].
-    pub fn set_u0_rgrad(&self, yy: &[T], dyy: &mut [T], data: &mut [T], ddata: &mut [T]) {
+    pub fn set_u0_rgrad<'a>(
+        &self,
+        yy: impl Into<LaneSlice<'a, T>>,
+        dyy: impl Into<LaneSliceMut<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+    ) {
         let f = self.grad_r().set_u0_rgrad;
         let args = [
             self.state(yy, "yy"),
-            self.state(dyy, "dyy").mutable(),
-            self.data(data, "data").mutable(),
-            self.data(ddata, "ddata").mutable(),
+            self.state_mut(dyy, "dyy"),
+            self.data_mut(data, "data"),
+            self.data_mut(ddata, "ddata"),
         ];
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(p[0], p[1], p[2], p[3], i, dim)
@@ -576,26 +659,38 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     }
 
     /// Writes the computed tensors to `data`, see [Compiler].
-    pub fn set_u0_grad(&self, yy: &[T], dyy: &mut [T], data: &mut [T], ddata: &mut [T]) {
+    pub fn set_u0_grad<'a>(
+        &self,
+        yy: impl Into<LaneSlice<'a, T>>,
+        dyy: impl Into<LaneSliceMut<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+    ) {
         let f = self.jit_grad_functions.set_u0_grad;
         let args = [
             self.state(yy, "yy"),
-            self.state(dyy, "dyy").mutable(),
-            self.data(data, "data").mutable(),
-            self.data(ddata, "ddata").mutable(),
+            self.state_mut(dyy, "dyy"),
+            self.data_mut(data, "data"),
+            self.data_mut(ddata, "ddata"),
         ];
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(p[0], p[1], p[2], p[3], i, dim)
         });
     }
 
-    pub fn calc_stop(&self, t: T, yy: &[T], data: &mut [T], stop: &mut [T]) {
+    pub fn calc_stop<'a>(
+        &self,
+        t: T,
+        yy: impl Into<LaneSlice<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        stop: impl Into<LaneSliceMut<'a, T>>,
+    ) {
         self.assert_has_stop();
         let f = self.jit_functions.calc_stop;
         let args = [
             self.state(yy, "yy"),
-            self.data(data, "data").mutable(),
-            self.stop(stop, "stop").mutable(),
+            self.data_mut(data, "data"),
+            self.stop_mut(stop, "stop"),
         ];
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(t, p[0], p[1], p[2], i, dim)
@@ -604,25 +699,25 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
 
     /// Writes the computed tensors to `data`, see [Compiler].
     #[allow(clippy::too_many_arguments)]
-    pub fn calc_stop_grad(
+    pub fn calc_stop_grad<'a>(
         &self,
         t: T,
-        yy: &[T],
-        dyy: &[T],
-        data: &mut [T],
-        ddata: &mut [T],
-        stop: &[T],
-        dstop: &mut [T],
+        yy: impl Into<LaneSlice<'a, T>>,
+        dyy: impl Into<LaneSlice<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+        stop: impl Into<LaneSlice<'a, T>>,
+        dstop: impl Into<LaneSliceMut<'a, T>>,
     ) {
         self.assert_has_stop();
         let f = self.jit_grad_functions.stop_grad;
         let args = [
             self.state(yy, "yy"),
             self.state(dyy, "dyy"),
-            self.data(data, "data").mutable(),
-            self.data(ddata, "ddata").mutable(),
+            self.data_mut(data, "data"),
+            self.data_mut(ddata, "ddata"),
             self.stop(stop, "stop"),
-            self.stop(dstop, "dstop").mutable(),
+            self.stop_mut(dstop, "dstop"),
         ];
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(t, p[0], p[1], p[2], p[3], p[4], p[5], i, dim)
@@ -631,25 +726,25 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
 
     /// Writes the computed tensors to `data`, see [Compiler].
     #[allow(clippy::too_many_arguments)]
-    pub fn calc_stop_rgrad(
+    pub fn calc_stop_rgrad<'a>(
         &self,
         t: T,
-        yy: &[T],
-        dyy: &mut [T],
-        data: &mut [T],
-        ddata: &mut [T],
-        stop: &[T],
-        dstop: &mut [T],
+        yy: impl Into<LaneSlice<'a, T>>,
+        dyy: impl Into<LaneSliceMut<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+        stop: impl Into<LaneSlice<'a, T>>,
+        dstop: impl Into<LaneSliceMut<'a, T>>,
     ) {
         self.assert_has_stop();
         let f = self.grad_r().stop_rgrad;
         let args = [
             self.state(yy, "yy"),
-            self.state(dyy, "dyy").mutable(),
-            self.data(data, "data").mutable(),
-            self.data(ddata, "ddata").mutable(),
+            self.state_mut(dyy, "dyy"),
+            self.data_mut(data, "data"),
+            self.data_mut(ddata, "ddata"),
             self.stop(stop, "stop"),
-            self.stop(dstop, "dstop").mutable(),
+            self.stop_mut(dstop, "dstop"),
         ];
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(t, p[0], p[1], p[2], p[3], p[4], p[5], i, dim)
@@ -657,23 +752,23 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     }
 
     /// Writes the computed tensors to `data`, see [Compiler].
-    pub fn calc_stop_sgrad(
+    pub fn calc_stop_sgrad<'a>(
         &self,
         t: T,
-        yy: &[T],
-        data: &mut [T],
-        ddata: &mut [T],
-        stop: &[T],
-        dstop: &mut [T],
+        yy: impl Into<LaneSlice<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+        stop: impl Into<LaneSlice<'a, T>>,
+        dstop: impl Into<LaneSliceMut<'a, T>>,
     ) {
         self.assert_has_stop();
         let f = self.sens_grad().stop_sgrad;
         let args = [
             self.state(yy, "yy"),
-            self.data(data, "data").mutable(),
-            self.data(ddata, "ddata").mutable(),
+            self.data_mut(data, "data"),
+            self.data_mut(ddata, "ddata"),
             self.stop(stop, "stop"),
-            self.stop(dstop, "dstop").mutable(),
+            self.stop_mut(dstop, "dstop"),
         ];
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(t, p[0], p[1], p[2], p[3], p[4], i, dim)
@@ -681,38 +776,45 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     }
 
     /// Writes the computed tensors to `data`, see [Compiler].
-    pub fn calc_stop_srgrad(
+    pub fn calc_stop_srgrad<'a>(
         &self,
         t: T,
-        yy: &[T],
-        data: &mut [T],
-        ddata: &mut [T],
-        stop: &[T],
-        dstop: &mut [T],
+        yy: impl Into<LaneSlice<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+        stop: impl Into<LaneSlice<'a, T>>,
+        dstop: impl Into<LaneSliceMut<'a, T>>,
     ) {
         self.assert_has_stop();
         let f = self.sens_rev_grad().stop_rgrad;
         let args = [
             self.state(yy, "yy"),
-            self.data(data, "data").mutable(),
-            self.data(ddata, "ddata").mutable(),
+            self.data_mut(data, "data"),
+            self.data_mut(ddata, "ddata"),
             self.stop(stop, "stop"),
-            self.stop(dstop, "dstop").mutable(),
+            self.stop_mut(dstop, "dstop"),
         ];
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(t, p[0], p[1], p[2], p[3], p[4], i, dim)
         });
     }
 
-    pub fn reset(&self, t: T, yy: &[T], data: &mut [T], reset: &mut [T]) {
+    pub fn reset<'a>(
+        &self,
+        t: T,
+        yy: impl Into<LaneSlice<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        reset: impl Into<LaneSliceMut<'a, T>>,
+    ) {
+        let reset = reset.into();
         if reset.is_empty() {
             return;
         }
         let f = self.jit_functions.reset;
         let args = [
             self.state(yy, "yy"),
-            self.data(data, "data").mutable(),
-            self.state(reset, "reset").mutable(),
+            self.data_mut(data, "data"),
+            self.state_mut(reset, "reset"),
         ];
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(t, p[0], p[1], p[2], i, dim)
@@ -721,16 +823,17 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
 
     /// Writes the computed tensors to `data`, see [Compiler].
     #[allow(clippy::too_many_arguments)]
-    pub fn reset_grad(
+    pub fn reset_grad<'a>(
         &self,
         t: T,
-        yy: &[T],
-        dyy: &[T],
-        data: &mut [T],
-        ddata: &mut [T],
-        reset: &[T],
-        dreset: &mut [T],
+        yy: impl Into<LaneSlice<'a, T>>,
+        dyy: impl Into<LaneSlice<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+        reset: impl Into<LaneSlice<'a, T>>,
+        dreset: impl Into<LaneSliceMut<'a, T>>,
     ) {
+        let dreset = dreset.into();
         if dreset.is_empty() {
             return;
         }
@@ -738,10 +841,10 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         let args = [
             self.state(yy, "yy"),
             self.state(dyy, "dyy"),
-            self.data(data, "data").mutable(),
-            self.data(ddata, "ddata").mutable(),
+            self.data_mut(data, "data"),
+            self.data_mut(ddata, "ddata"),
             self.state(reset, "reset"),
-            self.state(dreset, "dreset").mutable(),
+            self.state_mut(dreset, "dreset"),
         ];
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(t, p[0], p[1], p[2], p[3], p[4], p[5], i, dim)
@@ -750,27 +853,28 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
 
     /// Writes the computed tensors to `data`, see [Compiler].
     #[allow(clippy::too_many_arguments)]
-    pub fn reset_rgrad(
+    pub fn reset_rgrad<'a>(
         &self,
         t: T,
-        yy: &[T],
-        dyy: &mut [T],
-        data: &mut [T],
-        ddata: &mut [T],
-        reset: &[T],
-        dreset: &mut [T],
+        yy: impl Into<LaneSlice<'a, T>>,
+        dyy: impl Into<LaneSliceMut<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+        reset: impl Into<LaneSlice<'a, T>>,
+        dreset: impl Into<LaneSliceMut<'a, T>>,
     ) {
+        let dreset = dreset.into();
         if dreset.is_empty() {
             return;
         }
         let f = self.grad_r().reset_rgrad;
         let args = [
             self.state(yy, "yy"),
-            self.state(dyy, "dyy").mutable(),
-            self.data(data, "data").mutable(),
-            self.data(ddata, "ddata").mutable(),
+            self.state_mut(dyy, "dyy"),
+            self.data_mut(data, "data"),
+            self.data_mut(ddata, "ddata"),
             self.state(reset, "reset"),
-            self.state(dreset, "dreset").mutable(),
+            self.state_mut(dreset, "dreset"),
         ];
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(t, p[0], p[1], p[2], p[3], p[4], p[5], i, dim)
@@ -778,25 +882,26 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     }
 
     /// Writes the computed tensors to `data`, see [Compiler].
-    pub fn reset_sgrad(
+    pub fn reset_sgrad<'a>(
         &self,
         t: T,
-        yy: &[T],
-        data: &mut [T],
-        ddata: &mut [T],
-        reset: &[T],
-        dreset: &mut [T],
+        yy: impl Into<LaneSlice<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+        reset: impl Into<LaneSlice<'a, T>>,
+        dreset: impl Into<LaneSliceMut<'a, T>>,
     ) {
+        let dreset = dreset.into();
         if dreset.is_empty() {
             return;
         }
         let f = self.sens_grad().reset_sgrad;
         let args = [
             self.state(yy, "yy"),
-            self.data(data, "data").mutable(),
-            self.data(ddata, "ddata").mutable(),
+            self.data_mut(data, "data"),
+            self.data_mut(ddata, "ddata"),
             self.state(reset, "reset"),
-            self.state(dreset, "dreset").mutable(),
+            self.state_mut(dreset, "dreset"),
         ];
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(t, p[0], p[1], p[2], p[3], p[4], i, dim)
@@ -804,37 +909,44 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     }
 
     /// Writes the computed tensors to `data`, see [Compiler].
-    pub fn reset_srgrad(
+    pub fn reset_srgrad<'a>(
         &self,
         t: T,
-        yy: &[T],
-        data: &mut [T],
-        ddata: &mut [T],
-        reset: &[T],
-        dreset: &mut [T],
+        yy: impl Into<LaneSlice<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+        reset: impl Into<LaneSlice<'a, T>>,
+        dreset: impl Into<LaneSliceMut<'a, T>>,
     ) {
+        let dreset = dreset.into();
         if dreset.is_empty() {
             return;
         }
         let f = self.sens_rev_grad().reset_rgrad;
         let args = [
             self.state(yy, "yy"),
-            self.data(data, "data").mutable(),
-            self.data(ddata, "ddata").mutable(),
+            self.data_mut(data, "data"),
+            self.data_mut(ddata, "ddata"),
             self.state(reset, "reset"),
-            self.state(dreset, "dreset").mutable(),
+            self.state_mut(dreset, "dreset"),
         ];
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(t, p[0], p[1], p[2], p[3], p[4], i, dim)
         });
     }
 
-    pub fn rhs(&self, t: T, yy: &[T], data: &mut [T], rr: &mut [T]) {
+    pub fn rhs<'a>(
+        &self,
+        t: T,
+        yy: impl Into<LaneSlice<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        rr: impl Into<LaneSliceMut<'a, T>>,
+    ) {
         let f = self.jit_functions.rhs;
         let args = [
             self.state(yy, "yy"),
-            self.data(data, "data").mutable(),
-            self.state(rr, "rr").mutable(),
+            self.data_mut(data, "data"),
+            self.state_mut(rr, "rr"),
         ];
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(t, p[0], p[1], p[2], i, dim)
@@ -849,15 +961,21 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         self.has_reset
     }
 
-    pub fn mass(&self, t: T, v: &[T], data: &mut [T], mv: &mut [T]) {
+    pub fn mass<'a>(
+        &self,
+        t: T,
+        v: impl Into<LaneSlice<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        mv: impl Into<LaneSliceMut<'a, T>>,
+    ) {
         if !self.has_mass {
             panic!("Model does not have a mass function");
         }
         let f = self.jit_functions.mass;
         let args = [
             self.state(v, "v"),
-            self.data(data, "data").mutable(),
-            self.state(mv, "mv").mutable(),
+            self.data_mut(data, "data"),
+            self.state_mut(mv, "mv"),
         ];
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(t, p[0], p[1], p[2], i, dim)
@@ -874,24 +992,24 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
 
     /// Writes the computed tensors to `data`, see [Compiler].
     #[allow(clippy::too_many_arguments)]
-    pub fn rhs_grad(
+    pub fn rhs_grad<'a>(
         &self,
         t: T,
-        yy: &[T],
-        dyy: &[T],
-        data: &mut [T],
-        ddata: &mut [T],
-        rr: &[T],
-        drr: &mut [T],
+        yy: impl Into<LaneSlice<'a, T>>,
+        dyy: impl Into<LaneSlice<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+        rr: impl Into<LaneSlice<'a, T>>,
+        drr: impl Into<LaneSliceMut<'a, T>>,
     ) {
         let f = self.jit_grad_functions.rhs_grad;
         let args = [
             self.state(yy, "yy"),
             self.state(dyy, "dyy"),
-            self.data(data, "data").mutable(),
-            self.data(ddata, "ddata").mutable(),
+            self.data_mut(data, "data"),
+            self.data_mut(ddata, "ddata"),
             self.state(rr, "rr"),
-            self.state(drr, "drr").mutable(),
+            self.state_mut(drr, "drr"),
         ];
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(t, p[0], p[1], p[2], p[3], p[4], p[5], i, dim)
@@ -900,24 +1018,24 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
 
     /// Writes the computed tensors to `data`, see [Compiler].
     #[allow(clippy::too_many_arguments)]
-    pub fn rhs_rgrad(
+    pub fn rhs_rgrad<'a>(
         &self,
         t: T,
-        yy: &[T],
-        dyy: &mut [T],
-        data: &mut [T],
-        ddata: &mut [T],
-        rr: &[T],
-        drr: &mut [T],
+        yy: impl Into<LaneSlice<'a, T>>,
+        dyy: impl Into<LaneSliceMut<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+        rr: impl Into<LaneSlice<'a, T>>,
+        drr: impl Into<LaneSliceMut<'a, T>>,
     ) {
         let f = self.grad_r().rhs_rgrad;
         let args = [
             self.state(yy, "yy"),
-            self.state(dyy, "dyy").mutable(),
-            self.data(data, "data").mutable(),
-            self.data(ddata, "ddata").mutable(),
+            self.state_mut(dyy, "dyy"),
+            self.data_mut(data, "data"),
+            self.data_mut(ddata, "ddata"),
             self.state(rr, "rr"),
-            self.state(drr, "drr").mutable(),
+            self.state_mut(drr, "drr"),
         ];
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(t, p[0], p[1], p[2], p[3], p[4], p[5], i, dim)
@@ -925,17 +1043,24 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     }
 
     /// Writes the computed tensors to `data`, see [Compiler].
-    pub fn mass_rgrad(&self, t: T, dv: &mut [T], data: &mut [T], ddata: &mut [T], dmv: &mut [T]) {
+    pub fn mass_rgrad<'a>(
+        &self,
+        t: T,
+        dv: impl Into<LaneSliceMut<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+        dmv: impl Into<LaneSliceMut<'a, T>>,
+    ) {
         let f = self.grad_r().mass_rgrad;
         // the function computes the tensors that depend on the primal `v`, so the pointer must be
         // valid. The mass function is linear, so the value has no effect on the result.
         let v = vec![T::zero(); self.number_of_states];
         let args = [
             self.state(&v, "v"),
-            self.state(dv, "dv").mutable(),
-            self.data(data, "data").mutable(),
-            self.data(ddata, "ddata").mutable(),
-            self.state(dmv, "dmv").mutable(),
+            self.state_mut(dv, "dv"),
+            self.data_mut(data, "data"),
+            self.data_mut(ddata, "ddata"),
+            self.state_mut(dmv, "dmv"),
         ];
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             // `mv` is not read: the result arg is `DupNoNeed`
@@ -944,22 +1069,22 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     }
 
     /// Writes the computed tensors to `data`, see [Compiler].
-    pub fn rhs_sgrad(
+    pub fn rhs_sgrad<'a>(
         &self,
         t: T,
-        yy: &[T],
-        data: &mut [T],
-        ddata: &mut [T],
-        rr: &[T],
-        drr: &mut [T],
+        yy: impl Into<LaneSlice<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+        rr: impl Into<LaneSlice<'a, T>>,
+        drr: impl Into<LaneSliceMut<'a, T>>,
     ) {
         let f = self.sens_grad().rhs_sgrad;
         let args = [
             self.state(yy, "yy"),
-            self.data(data, "data").mutable(),
-            self.data(ddata, "ddata").mutable(),
+            self.data_mut(data, "data"),
+            self.data_mut(ddata, "ddata"),
             self.state(rr, "rr"),
-            self.state(drr, "drr").mutable(),
+            self.state_mut(drr, "drr"),
         ];
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(t, p[0], p[1], p[2], p[3], p[4], i, dim)
@@ -967,34 +1092,40 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     }
 
     /// Writes the computed tensors to `data`, see [Compiler].
-    pub fn rhs_srgrad(
+    pub fn rhs_srgrad<'a>(
         &self,
         t: T,
-        yy: &[T],
-        data: &mut [T],
-        ddata: &mut [T],
-        rr: &[T],
-        drr: &mut [T],
+        yy: impl Into<LaneSlice<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+        rr: impl Into<LaneSlice<'a, T>>,
+        drr: impl Into<LaneSliceMut<'a, T>>,
     ) {
         let f = self.sens_rev_grad().rhs_rgrad;
         let args = [
             self.state(yy, "yy"),
-            self.data(data, "data").mutable(),
-            self.data(ddata, "ddata").mutable(),
+            self.data_mut(data, "data"),
+            self.data_mut(ddata, "ddata"),
             self.state(rr, "rr"),
-            self.state(drr, "drr").mutable(),
+            self.state_mut(drr, "drr"),
         ];
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(t, p[0], p[1], p[2], p[3], p[4], i, dim)
         });
     }
 
-    pub fn calc_out(&self, t: T, yy: &[T], data: &mut [T], out: &mut [T]) {
+    pub fn calc_out<'a>(
+        &self,
+        t: T,
+        yy: impl Into<LaneSlice<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        out: impl Into<LaneSliceMut<'a, T>>,
+    ) {
         let f = self.jit_functions.calc_out;
         let args = [
             self.state(yy, "yy"),
-            self.data(data, "data").mutable(),
-            self.out(out, "out").mutable(),
+            self.data_mut(data, "data"),
+            self.out_mut(out, "out"),
         ];
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(t, p[0], p[1], p[2], i, dim)
@@ -1003,24 +1134,24 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
 
     /// Writes the computed tensors to `data`, see [Compiler].
     #[allow(clippy::too_many_arguments)]
-    pub fn calc_out_grad(
+    pub fn calc_out_grad<'a>(
         &self,
         t: T,
-        yy: &[T],
-        dyy: &[T],
-        data: &mut [T],
-        ddata: &mut [T],
-        out: &[T],
-        dout: &mut [T],
+        yy: impl Into<LaneSlice<'a, T>>,
+        dyy: impl Into<LaneSlice<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+        out: impl Into<LaneSlice<'a, T>>,
+        dout: impl Into<LaneSliceMut<'a, T>>,
     ) {
         let f = self.jit_grad_functions.calc_out_grad;
         let args = [
             self.state(yy, "yy"),
             self.state(dyy, "dyy"),
-            self.data(data, "data").mutable(),
-            self.data(ddata, "ddata").mutable(),
+            self.data_mut(data, "data"),
+            self.data_mut(ddata, "ddata"),
             self.out(out, "out"),
-            self.out(dout, "dout").mutable(),
+            self.out_mut(dout, "dout"),
         ];
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(t, p[0], p[1], p[2], p[3], p[4], p[5], i, dim)
@@ -1029,24 +1160,24 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
 
     /// Writes the computed tensors to `data`, see [Compiler].
     #[allow(clippy::too_many_arguments)]
-    pub fn calc_out_rgrad(
+    pub fn calc_out_rgrad<'a>(
         &self,
         t: T,
-        yy: &[T],
-        dyy: &mut [T],
-        data: &mut [T],
-        ddata: &mut [T],
-        out: &[T],
-        dout: &mut [T],
+        yy: impl Into<LaneSlice<'a, T>>,
+        dyy: impl Into<LaneSliceMut<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+        out: impl Into<LaneSlice<'a, T>>,
+        dout: impl Into<LaneSliceMut<'a, T>>,
     ) {
         let f = self.grad_r().calc_out_rgrad;
         let args = [
             self.state(yy, "yy"),
-            self.state(dyy, "dyy").mutable(),
-            self.data(data, "data").mutable(),
-            self.data(ddata, "ddata").mutable(),
+            self.state_mut(dyy, "dyy"),
+            self.data_mut(data, "data"),
+            self.data_mut(ddata, "ddata"),
             self.out(out, "out"),
-            self.out(dout, "dout").mutable(),
+            self.out_mut(dout, "dout"),
         ];
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(t, p[0], p[1], p[2], p[3], p[4], p[5], i, dim)
@@ -1054,22 +1185,22 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     }
 
     /// Writes the computed tensors to `data`, see [Compiler].
-    pub fn calc_out_sgrad(
+    pub fn calc_out_sgrad<'a>(
         &self,
         t: T,
-        yy: &[T],
-        data: &mut [T],
-        ddata: &mut [T],
-        out: &[T],
-        dout: &mut [T],
+        yy: impl Into<LaneSlice<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+        out: impl Into<LaneSlice<'a, T>>,
+        dout: impl Into<LaneSliceMut<'a, T>>,
     ) {
         let f = self.sens_grad().calc_out_sgrad;
         let args = [
             self.state(yy, "yy"),
-            self.data(data, "data").mutable(),
-            self.data(ddata, "ddata").mutable(),
+            self.data_mut(data, "data"),
+            self.data_mut(ddata, "ddata"),
             self.out(out, "out"),
-            self.out(dout, "dout").mutable(),
+            self.out_mut(dout, "dout"),
         ];
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(t, p[0], p[1], p[2], p[3], p[4], i, dim)
@@ -1077,22 +1208,22 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     }
 
     /// Writes the computed tensors to `data`, see [Compiler].
-    pub fn calc_out_srgrad(
+    pub fn calc_out_srgrad<'a>(
         &self,
         t: T,
-        yy: &[T],
-        data: &mut [T],
-        ddata: &mut [T],
-        out: &[T],
-        dout: &mut [T],
+        yy: impl Into<LaneSlice<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+        out: impl Into<LaneSlice<'a, T>>,
+        dout: impl Into<LaneSliceMut<'a, T>>,
     ) {
         let f = self.sens_rev_grad().calc_out_rgrad;
         let args = [
             self.state(yy, "yy"),
-            self.data(data, "data").mutable(),
-            self.data(ddata, "ddata").mutable(),
+            self.data_mut(data, "data"),
+            self.data_mut(ddata, "ddata"),
             self.out(out, "out"),
-            self.out(dout, "dout").mutable(),
+            self.out_mut(dout, "dout"),
         ];
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(t, p[0], p[1], p[2], p[3], p[4], i, dim)
@@ -1136,30 +1267,33 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
 
     /// `data` holds one lane per batch member, and `inputs` one lane per batch member or a single
     /// lane for all of them.
-    pub fn set_inputs(&self, inputs: &[T], data: &mut [T], model_index: u32) {
+    pub fn set_inputs<'a>(
+        &self,
+        inputs: impl Into<LaneSlice<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        model_index: u32,
+    ) {
         let f = self.jit_functions.set_inputs;
-        let args = [
-            self.inputs(inputs, "inputs"),
-            self.data(data, "data").mutable(),
-        ];
+        let args = [self.inputs(inputs, "inputs"), self.data_mut(data, "data")];
         self.for_each_lane(args, false, |p, _, _| unsafe { f(p[0], p[1], model_index) });
     }
 
-    pub fn get_inputs(&self, inputs: &mut [T], data: &[T]) {
+    pub fn get_inputs<'a>(
+        &self,
+        inputs: impl Into<LaneSliceMut<'a, T>>,
+        data: impl Into<LaneSlice<'a, T>>,
+    ) {
         let f = self.jit_functions.get_inputs;
-        let args = [
-            self.inputs(inputs, "inputs").mutable(),
-            self.data(data, "data"),
-        ];
+        let args = [self.inputs_mut(inputs, "inputs"), self.data(data, "data")];
         self.for_each_lane(args, false, |p, _, _| unsafe { f(p[0], p[1]) });
     }
 
-    pub fn set_inputs_grad(
+    pub fn set_inputs_grad<'a>(
         &self,
-        inputs: &[T],
-        dinputs: &[T],
-        data: &[T],
-        ddata: &mut [T],
+        inputs: impl Into<LaneSlice<'a, T>>,
+        dinputs: impl Into<LaneSlice<'a, T>>,
+        data: impl Into<LaneSlice<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
         model_index: u32,
     ) {
         let f = self.jit_grad_functions.set_inputs_grad;
@@ -1167,62 +1301,62 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
             self.inputs(inputs, "inputs"),
             self.inputs(dinputs, "dinputs"),
             self.data(data, "data"),
-            self.data(ddata, "ddata").mutable(),
+            self.data_mut(ddata, "ddata"),
         ];
         self.for_each_lane(args, false, |p, _, _| unsafe {
             f(p[0], p[1], p[2], p[3], model_index)
         });
     }
 
-    pub fn set_inputs_rgrad(
+    pub fn set_inputs_rgrad<'a>(
         &self,
-        inputs: &[T],
-        dinputs: &mut [T],
-        data: &[T],
-        ddata: &mut [T],
+        inputs: impl Into<LaneSlice<'a, T>>,
+        dinputs: impl Into<LaneSliceMut<'a, T>>,
+        data: impl Into<LaneSlice<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
         model_index: u32,
     ) {
         let f = self.grad_r().set_inputs_rgrad;
         let args = [
             self.inputs(inputs, "inputs"),
-            self.inputs(dinputs, "dinputs").mutable(),
+            self.inputs_mut(dinputs, "dinputs"),
             self.data(data, "data"),
-            self.data(ddata, "ddata").mutable(),
+            self.data_mut(ddata, "ddata"),
         ];
         self.for_each_lane(args, false, |p, _, _| unsafe {
             f(p[0], p[1], p[2], p[3], model_index)
         });
     }
 
-    /// The args of a second-order function, with the `dyy` args if `dyy` is given and the
-    /// result args of kind `kind`.
+    /// The args of a second-order function, with the `dyy` and `dyy_t` args if they are given and
+    /// the result args of kind `kind`.
     #[allow(clippy::too_many_arguments)]
     fn grad_grad_args<'a, const N: usize>(
         &self,
-        yy: &'a [T],
-        yy_t: &'a [T],
-        dyy: Option<(&'a [T], &'a [T], bool)>,
-        data: &'a [T],
-        data_t: &'a [T],
-        ddata: &'a [T],
-        ddata_t: &'a [T],
+        yy: impl Into<LaneSlice<'a, T>>,
+        yy_t: impl Into<LaneSlice<'a, T>>,
+        dyy: Option<[LaneArg<'a, T>; 2]>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        data_t: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+        ddata_t: impl Into<LaneSliceMut<'a, T>>,
         kind: ArgKind,
-        res: [&'a [T]; 4],
+        res: impl Into<LaneSlice<'a, T>>,
+        res_t: impl Into<LaneSliceMut<'a, T>>,
+        dres: impl Into<LaneSliceMut<'a, T>>,
+        dres_t: impl Into<LaneSliceMut<'a, T>>,
     ) -> [LaneArg<'a, T>; N] {
         let mut args = vec![self.state(yy, "yy"), self.state(yy_t, "yy_t")];
-        if let Some((dyy, dyy_t, mutable)) = dyy {
-            let dyy = [self.state(dyy, "dyy"), self.state(dyy_t, "dyy_t")];
-            args.extend(dyy.map(|a| if mutable { a.mutable() } else { a }));
-        }
+        args.extend(dyy.into_iter().flatten());
         args.extend([
-            self.data(data, "data").mutable(),
-            self.data(data_t, "data_t").mutable(),
-            self.data(ddata, "ddata").mutable(),
-            self.data(ddata_t, "ddata_t").mutable(),
-            self.arg(res[0], kind, "res"),
-            self.arg(res[1], kind, "res_t").mutable(),
-            self.arg(res[2], kind, "dres").mutable(),
-            self.arg(res[3], kind, "dres_t").mutable(),
+            self.data_mut(data, "data"),
+            self.data_mut(data_t, "data_t"),
+            self.data_mut(ddata, "ddata"),
+            self.data_mut(ddata_t, "ddata_t"),
+            self.arg(res, kind, "res"),
+            self.arg_mut(res_t, kind, "res_t"),
+            self.arg_mut(dres, kind, "dres"),
+            self.arg_mut(dres_t, kind, "dres_t"),
         ]);
         args.try_into().unwrap_or_else(|_| unreachable!())
     }
@@ -1234,33 +1368,36 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     /// `ddata_t` to zero. The first derivative in direction 1 is in `drr` and the second
     /// derivative is in `drr_t`.
     #[allow(clippy::too_many_arguments)]
-    pub fn rhs_grad_grad(
+    pub fn rhs_grad_grad<'a>(
         &self,
         t: T,
-        yy: &[T],
-        yy_t: &[T],
-        dyy: &[T],
-        dyy_t: &[T],
-        data: &mut [T],
-        data_t: &mut [T],
-        ddata: &mut [T],
-        ddata_t: &mut [T],
-        rr: &[T],
-        rr_t: &mut [T],
-        drr: &mut [T],
-        drr_t: &mut [T],
+        yy: impl Into<LaneSlice<'a, T>>,
+        yy_t: impl Into<LaneSlice<'a, T>>,
+        dyy: impl Into<LaneSlice<'a, T>>,
+        dyy_t: impl Into<LaneSlice<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        data_t: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+        ddata_t: impl Into<LaneSliceMut<'a, T>>,
+        rr: impl Into<LaneSlice<'a, T>>,
+        rr_t: impl Into<LaneSliceMut<'a, T>>,
+        drr: impl Into<LaneSliceMut<'a, T>>,
+        drr_t: impl Into<LaneSliceMut<'a, T>>,
     ) {
         let f = self.grad_grad_functions().rhs_grad_grad;
         let args = self.grad_grad_args::<12>(
             yy,
             yy_t,
-            Some((dyy, dyy_t, false)),
+            Some([self.state(dyy, "dyy"), self.state(dyy_t, "dyy_t")]),
             data,
             data_t,
             ddata,
             ddata_t,
             ArgKind::State,
-            [rr, rr_t, drr, drr_t],
+            rr,
+            rr_t,
+            drr,
+            drr_t,
         );
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(
@@ -1277,33 +1414,36 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     /// The first-order adjoint is in `dyy` (state) and `ddata` (read the inputs part with
     /// [Self::get_inputs]). Its tangent is in `dyy_t` and `ddata_t`.
     #[allow(clippy::too_many_arguments)]
-    pub fn rhs_rgrad_grad(
+    pub fn rhs_rgrad_grad<'a>(
         &self,
         t: T,
-        yy: &[T],
-        yy_t: &[T],
-        dyy: &mut [T],
-        dyy_t: &mut [T],
-        data: &mut [T],
-        data_t: &mut [T],
-        ddata: &mut [T],
-        ddata_t: &mut [T],
-        rr: &[T],
-        rr_t: &mut [T],
-        drr: &mut [T],
-        drr_t: &mut [T],
+        yy: impl Into<LaneSlice<'a, T>>,
+        yy_t: impl Into<LaneSlice<'a, T>>,
+        dyy: impl Into<LaneSliceMut<'a, T>>,
+        dyy_t: impl Into<LaneSliceMut<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        data_t: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+        ddata_t: impl Into<LaneSliceMut<'a, T>>,
+        rr: impl Into<LaneSlice<'a, T>>,
+        rr_t: impl Into<LaneSliceMut<'a, T>>,
+        drr: impl Into<LaneSliceMut<'a, T>>,
+        drr_t: impl Into<LaneSliceMut<'a, T>>,
     ) {
         let f = self.rev_grad_grad_functions().rhs_rgrad_grad;
         let args = self.grad_grad_args::<12>(
             yy,
             yy_t,
-            Some((&*dyy, &*dyy_t, true)),
+            Some([self.state_mut(dyy, "dyy"), self.state_mut(dyy_t, "dyy_t")]),
             data,
             data_t,
             ddata,
             ddata_t,
             ArgKind::State,
-            [rr, rr_t, drr, drr_t],
+            rr,
+            rr_t,
+            drr,
+            drr_t,
         );
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(
@@ -1315,19 +1455,19 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     /// Forward-over-reverse derivative of [Self::rhs_srgrad]. The same as
     /// [Self::rhs_rgrad_grad], but with no state adjoint.
     #[allow(clippy::too_many_arguments)]
-    pub fn rhs_srgrad_grad(
+    pub fn rhs_srgrad_grad<'a>(
         &self,
         t: T,
-        yy: &[T],
-        yy_t: &[T],
-        data: &mut [T],
-        data_t: &mut [T],
-        ddata: &mut [T],
-        ddata_t: &mut [T],
-        rr: &[T],
-        rr_t: &mut [T],
-        drr: &mut [T],
-        drr_t: &mut [T],
+        yy: impl Into<LaneSlice<'a, T>>,
+        yy_t: impl Into<LaneSlice<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        data_t: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+        ddata_t: impl Into<LaneSliceMut<'a, T>>,
+        rr: impl Into<LaneSlice<'a, T>>,
+        rr_t: impl Into<LaneSliceMut<'a, T>>,
+        drr: impl Into<LaneSliceMut<'a, T>>,
+        drr_t: impl Into<LaneSliceMut<'a, T>>,
     ) {
         let f = self.rev_grad_grad_functions().rhs_srgrad_grad;
         let args = self.grad_grad_args::<10>(
@@ -1339,7 +1479,10 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
             ddata,
             ddata_t,
             ArgKind::State,
-            [rr, rr_t, drr, drr_t],
+            rr,
+            rr_t,
+            drr,
+            drr_t,
         );
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(
@@ -1351,33 +1494,36 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     /// Forward-over-forward derivative of the output. The args are the same as for
     /// [Self::rhs_grad_grad]. The second derivative is in `dout_t`.
     #[allow(clippy::too_many_arguments)]
-    pub fn calc_out_grad_grad(
+    pub fn calc_out_grad_grad<'a>(
         &self,
         t: T,
-        yy: &[T],
-        yy_t: &[T],
-        dyy: &[T],
-        dyy_t: &[T],
-        data: &mut [T],
-        data_t: &mut [T],
-        ddata: &mut [T],
-        ddata_t: &mut [T],
-        out: &[T],
-        out_t: &mut [T],
-        dout: &mut [T],
-        dout_t: &mut [T],
+        yy: impl Into<LaneSlice<'a, T>>,
+        yy_t: impl Into<LaneSlice<'a, T>>,
+        dyy: impl Into<LaneSlice<'a, T>>,
+        dyy_t: impl Into<LaneSlice<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        data_t: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+        ddata_t: impl Into<LaneSliceMut<'a, T>>,
+        out: impl Into<LaneSlice<'a, T>>,
+        out_t: impl Into<LaneSliceMut<'a, T>>,
+        dout: impl Into<LaneSliceMut<'a, T>>,
+        dout_t: impl Into<LaneSliceMut<'a, T>>,
     ) {
         let f = self.grad_grad_functions().calc_out_grad_grad;
         let args = self.grad_grad_args::<12>(
             yy,
             yy_t,
-            Some((dyy, dyy_t, false)),
+            Some([self.state(dyy, "dyy"), self.state(dyy_t, "dyy_t")]),
             data,
             data_t,
             ddata,
             ddata_t,
             ArgKind::Out,
-            [out, out_t, dout, dout_t],
+            out,
+            out_t,
+            dout,
+            dout_t,
         );
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(
@@ -1389,33 +1535,36 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     /// Forward-over-reverse derivative of the output. The args are the same as for
     /// [Self::rhs_rgrad_grad].
     #[allow(clippy::too_many_arguments)]
-    pub fn calc_out_rgrad_grad(
+    pub fn calc_out_rgrad_grad<'a>(
         &self,
         t: T,
-        yy: &[T],
-        yy_t: &[T],
-        dyy: &mut [T],
-        dyy_t: &mut [T],
-        data: &mut [T],
-        data_t: &mut [T],
-        ddata: &mut [T],
-        ddata_t: &mut [T],
-        out: &[T],
-        out_t: &mut [T],
-        dout: &mut [T],
-        dout_t: &mut [T],
+        yy: impl Into<LaneSlice<'a, T>>,
+        yy_t: impl Into<LaneSlice<'a, T>>,
+        dyy: impl Into<LaneSliceMut<'a, T>>,
+        dyy_t: impl Into<LaneSliceMut<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        data_t: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+        ddata_t: impl Into<LaneSliceMut<'a, T>>,
+        out: impl Into<LaneSlice<'a, T>>,
+        out_t: impl Into<LaneSliceMut<'a, T>>,
+        dout: impl Into<LaneSliceMut<'a, T>>,
+        dout_t: impl Into<LaneSliceMut<'a, T>>,
     ) {
         let f = self.rev_grad_grad_functions().calc_out_rgrad_grad;
         let args = self.grad_grad_args::<12>(
             yy,
             yy_t,
-            Some((&*dyy, &*dyy_t, true)),
+            Some([self.state_mut(dyy, "dyy"), self.state_mut(dyy_t, "dyy_t")]),
             data,
             data_t,
             ddata,
             ddata_t,
             ArgKind::Out,
-            [out, out_t, dout, dout_t],
+            out,
+            out_t,
+            dout,
+            dout_t,
         );
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(
@@ -1427,19 +1576,19 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     /// Forward-over-reverse derivative of [Self::calc_out_srgrad]. The args are the same as
     /// for [Self::rhs_srgrad_grad].
     #[allow(clippy::too_many_arguments)]
-    pub fn calc_out_srgrad_grad(
+    pub fn calc_out_srgrad_grad<'a>(
         &self,
         t: T,
-        yy: &[T],
-        yy_t: &[T],
-        data: &mut [T],
-        data_t: &mut [T],
-        ddata: &mut [T],
-        ddata_t: &mut [T],
-        out: &[T],
-        out_t: &mut [T],
-        dout: &mut [T],
-        dout_t: &mut [T],
+        yy: impl Into<LaneSlice<'a, T>>,
+        yy_t: impl Into<LaneSlice<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        data_t: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+        ddata_t: impl Into<LaneSliceMut<'a, T>>,
+        out: impl Into<LaneSlice<'a, T>>,
+        out_t: impl Into<LaneSliceMut<'a, T>>,
+        dout: impl Into<LaneSliceMut<'a, T>>,
+        dout_t: impl Into<LaneSliceMut<'a, T>>,
     ) {
         let f = self.rev_grad_grad_functions().calc_out_srgrad_grad;
         let args = self.grad_grad_args::<10>(
@@ -1451,7 +1600,10 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
             ddata,
             ddata_t,
             ArgKind::Out,
-            [out, out_t, dout, dout_t],
+            out,
+            out_t,
+            dout,
+            dout_t,
         );
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(
@@ -1465,22 +1617,23 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     /// derivative is in `dreset_t`.
     /// Returns at once if the reset output is empty.
     #[allow(clippy::too_many_arguments)]
-    pub fn reset_grad_grad(
+    pub fn reset_grad_grad<'a>(
         &self,
         t: T,
-        yy: &[T],
-        yy_t: &[T],
-        dyy: &[T],
-        dyy_t: &[T],
-        data: &mut [T],
-        data_t: &mut [T],
-        ddata: &mut [T],
-        ddata_t: &mut [T],
-        reset: &[T],
-        reset_t: &mut [T],
-        dreset: &mut [T],
-        dreset_t: &mut [T],
+        yy: impl Into<LaneSlice<'a, T>>,
+        yy_t: impl Into<LaneSlice<'a, T>>,
+        dyy: impl Into<LaneSlice<'a, T>>,
+        dyy_t: impl Into<LaneSlice<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        data_t: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+        ddata_t: impl Into<LaneSliceMut<'a, T>>,
+        reset: impl Into<LaneSlice<'a, T>>,
+        reset_t: impl Into<LaneSliceMut<'a, T>>,
+        dreset: impl Into<LaneSliceMut<'a, T>>,
+        dreset_t: impl Into<LaneSliceMut<'a, T>>,
     ) {
+        let dreset = dreset.into();
         if dreset.is_empty() {
             return;
         }
@@ -1488,13 +1641,16 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         let args = self.grad_grad_args::<12>(
             yy,
             yy_t,
-            Some((dyy, dyy_t, false)),
+            Some([self.state(dyy, "dyy"), self.state(dyy_t, "dyy_t")]),
             data,
             data_t,
             ddata,
             ddata_t,
             ArgKind::State,
-            [reset, reset_t, dreset, dreset_t],
+            reset,
+            reset_t,
+            dreset,
+            dreset_t,
         );
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(
@@ -1507,22 +1663,23 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     /// [Self::rhs_rgrad_grad].
     /// Returns at once if the reset output is empty.
     #[allow(clippy::too_many_arguments)]
-    pub fn reset_rgrad_grad(
+    pub fn reset_rgrad_grad<'a>(
         &self,
         t: T,
-        yy: &[T],
-        yy_t: &[T],
-        dyy: &mut [T],
-        dyy_t: &mut [T],
-        data: &mut [T],
-        data_t: &mut [T],
-        ddata: &mut [T],
-        ddata_t: &mut [T],
-        reset: &[T],
-        reset_t: &mut [T],
-        dreset: &mut [T],
-        dreset_t: &mut [T],
+        yy: impl Into<LaneSlice<'a, T>>,
+        yy_t: impl Into<LaneSlice<'a, T>>,
+        dyy: impl Into<LaneSliceMut<'a, T>>,
+        dyy_t: impl Into<LaneSliceMut<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        data_t: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+        ddata_t: impl Into<LaneSliceMut<'a, T>>,
+        reset: impl Into<LaneSlice<'a, T>>,
+        reset_t: impl Into<LaneSliceMut<'a, T>>,
+        dreset: impl Into<LaneSliceMut<'a, T>>,
+        dreset_t: impl Into<LaneSliceMut<'a, T>>,
     ) {
+        let dreset = dreset.into();
         if dreset.is_empty() {
             return;
         }
@@ -1530,13 +1687,16 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
         let args = self.grad_grad_args::<12>(
             yy,
             yy_t,
-            Some((&*dyy, &*dyy_t, true)),
+            Some([self.state_mut(dyy, "dyy"), self.state_mut(dyy_t, "dyy_t")]),
             data,
             data_t,
             ddata,
             ddata_t,
             ArgKind::State,
-            [reset, reset_t, dreset, dreset_t],
+            reset,
+            reset_t,
+            dreset,
+            dreset_t,
         );
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(
@@ -1549,20 +1709,21 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     /// [Self::rhs_srgrad_grad].
     /// Returns at once if the reset output is empty.
     #[allow(clippy::too_many_arguments)]
-    pub fn reset_srgrad_grad(
+    pub fn reset_srgrad_grad<'a>(
         &self,
         t: T,
-        yy: &[T],
-        yy_t: &[T],
-        data: &mut [T],
-        data_t: &mut [T],
-        ddata: &mut [T],
-        ddata_t: &mut [T],
-        reset: &[T],
-        reset_t: &mut [T],
-        dreset: &mut [T],
-        dreset_t: &mut [T],
+        yy: impl Into<LaneSlice<'a, T>>,
+        yy_t: impl Into<LaneSlice<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        data_t: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+        ddata_t: impl Into<LaneSliceMut<'a, T>>,
+        reset: impl Into<LaneSlice<'a, T>>,
+        reset_t: impl Into<LaneSliceMut<'a, T>>,
+        dreset: impl Into<LaneSliceMut<'a, T>>,
+        dreset_t: impl Into<LaneSliceMut<'a, T>>,
     ) {
+        let dreset = dreset.into();
         if dreset.is_empty() {
             return;
         }
@@ -1576,7 +1737,10 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
             ddata,
             ddata_t,
             ArgKind::State,
-            [reset, reset_t, dreset, dreset_t],
+            reset,
+            reset_t,
+            dreset,
+            dreset_t,
         );
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(
@@ -1590,34 +1754,37 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     /// derivative is in `dstop_t`.
     /// Panics if the model has no stop function.
     #[allow(clippy::too_many_arguments)]
-    pub fn calc_stop_grad_grad(
+    pub fn calc_stop_grad_grad<'a>(
         &self,
         t: T,
-        yy: &[T],
-        yy_t: &[T],
-        dyy: &[T],
-        dyy_t: &[T],
-        data: &mut [T],
-        data_t: &mut [T],
-        ddata: &mut [T],
-        ddata_t: &mut [T],
-        stop: &[T],
-        stop_t: &mut [T],
-        dstop: &mut [T],
-        dstop_t: &mut [T],
+        yy: impl Into<LaneSlice<'a, T>>,
+        yy_t: impl Into<LaneSlice<'a, T>>,
+        dyy: impl Into<LaneSlice<'a, T>>,
+        dyy_t: impl Into<LaneSlice<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        data_t: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+        ddata_t: impl Into<LaneSliceMut<'a, T>>,
+        stop: impl Into<LaneSlice<'a, T>>,
+        stop_t: impl Into<LaneSliceMut<'a, T>>,
+        dstop: impl Into<LaneSliceMut<'a, T>>,
+        dstop_t: impl Into<LaneSliceMut<'a, T>>,
     ) {
         self.assert_has_stop();
         let f = self.grad_grad_functions().calc_stop_grad_grad;
         let args = self.grad_grad_args::<12>(
             yy,
             yy_t,
-            Some((dyy, dyy_t, false)),
+            Some([self.state(dyy, "dyy"), self.state(dyy_t, "dyy_t")]),
             data,
             data_t,
             ddata,
             ddata_t,
             ArgKind::Stop,
-            [stop, stop_t, dstop, dstop_t],
+            stop,
+            stop_t,
+            dstop,
+            dstop_t,
         );
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(
@@ -1630,34 +1797,37 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     /// [Self::rhs_rgrad_grad].
     /// Panics if the model has no stop function.
     #[allow(clippy::too_many_arguments)]
-    pub fn calc_stop_rgrad_grad(
+    pub fn calc_stop_rgrad_grad<'a>(
         &self,
         t: T,
-        yy: &[T],
-        yy_t: &[T],
-        dyy: &mut [T],
-        dyy_t: &mut [T],
-        data: &mut [T],
-        data_t: &mut [T],
-        ddata: &mut [T],
-        ddata_t: &mut [T],
-        stop: &[T],
-        stop_t: &mut [T],
-        dstop: &mut [T],
-        dstop_t: &mut [T],
+        yy: impl Into<LaneSlice<'a, T>>,
+        yy_t: impl Into<LaneSlice<'a, T>>,
+        dyy: impl Into<LaneSliceMut<'a, T>>,
+        dyy_t: impl Into<LaneSliceMut<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        data_t: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+        ddata_t: impl Into<LaneSliceMut<'a, T>>,
+        stop: impl Into<LaneSlice<'a, T>>,
+        stop_t: impl Into<LaneSliceMut<'a, T>>,
+        dstop: impl Into<LaneSliceMut<'a, T>>,
+        dstop_t: impl Into<LaneSliceMut<'a, T>>,
     ) {
         self.assert_has_stop();
         let f = self.rev_grad_grad_functions().calc_stop_rgrad_grad;
         let args = self.grad_grad_args::<12>(
             yy,
             yy_t,
-            Some((&*dyy, &*dyy_t, true)),
+            Some([self.state_mut(dyy, "dyy"), self.state_mut(dyy_t, "dyy_t")]),
             data,
             data_t,
             ddata,
             ddata_t,
             ArgKind::Stop,
-            [stop, stop_t, dstop, dstop_t],
+            stop,
+            stop_t,
+            dstop,
+            dstop_t,
         );
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(
@@ -1670,19 +1840,19 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     /// [Self::rhs_srgrad_grad].
     /// Panics if the model has no stop function.
     #[allow(clippy::too_many_arguments)]
-    pub fn calc_stop_srgrad_grad(
+    pub fn calc_stop_srgrad_grad<'a>(
         &self,
         t: T,
-        yy: &[T],
-        yy_t: &[T],
-        data: &mut [T],
-        data_t: &mut [T],
-        ddata: &mut [T],
-        ddata_t: &mut [T],
-        stop: &[T],
-        stop_t: &mut [T],
-        dstop: &mut [T],
-        dstop_t: &mut [T],
+        yy: impl Into<LaneSlice<'a, T>>,
+        yy_t: impl Into<LaneSlice<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        data_t: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+        ddata_t: impl Into<LaneSliceMut<'a, T>>,
+        stop: impl Into<LaneSlice<'a, T>>,
+        stop_t: impl Into<LaneSliceMut<'a, T>>,
+        dstop: impl Into<LaneSliceMut<'a, T>>,
+        dstop_t: impl Into<LaneSliceMut<'a, T>>,
     ) {
         self.assert_has_stop();
         let f = self.rev_grad_grad_functions().calc_stop_srgrad_grad;
@@ -1695,7 +1865,10 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
             ddata,
             ddata_t,
             ArgKind::Stop,
-            [stop, stop_t, dstop, dstop_t],
+            stop,
+            stop_t,
+            dstop,
+            dstop_t,
         );
         self.for_each_lane(args, true, |p, i, dim| unsafe {
             f(
@@ -1709,16 +1882,16 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     /// [Self::set_inputs]), and set `ddata_t` to zero. The first derivative is in `dyy` and
     /// the second derivative is in `dyy_t`.
     #[allow(clippy::too_many_arguments)]
-    pub fn set_u0_grad_grad(
+    pub fn set_u0_grad_grad<'a>(
         &self,
-        yy: &[T],
-        yy_t: &mut [T],
-        dyy: &mut [T],
-        dyy_t: &mut [T],
-        data: &mut [T],
-        data_t: &mut [T],
-        ddata: &mut [T],
-        ddata_t: &mut [T],
+        yy: impl Into<LaneSlice<'a, T>>,
+        yy_t: impl Into<LaneSliceMut<'a, T>>,
+        dyy: impl Into<LaneSliceMut<'a, T>>,
+        dyy_t: impl Into<LaneSliceMut<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        data_t: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+        ddata_t: impl Into<LaneSliceMut<'a, T>>,
     ) {
         let f = self.grad_grad_functions().set_u0_grad_grad;
         let args = self.set_u0_grad_grad_args(yy, yy_t, dyy, dyy_t, data, data_t, ddata, ddata_t);
@@ -1733,16 +1906,16 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     /// adjoint is in `ddata` and its tangent is in `ddata_t` (read the inputs part with
     /// [Self::get_inputs]).
     #[allow(clippy::too_many_arguments)]
-    pub fn set_u0_rgrad_grad(
+    pub fn set_u0_rgrad_grad<'a>(
         &self,
-        yy: &[T],
-        yy_t: &mut [T],
-        dyy: &mut [T],
-        dyy_t: &mut [T],
-        data: &mut [T],
-        data_t: &mut [T],
-        ddata: &mut [T],
-        ddata_t: &mut [T],
+        yy: impl Into<LaneSlice<'a, T>>,
+        yy_t: impl Into<LaneSliceMut<'a, T>>,
+        dyy: impl Into<LaneSliceMut<'a, T>>,
+        dyy_t: impl Into<LaneSliceMut<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        data_t: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+        ddata_t: impl Into<LaneSliceMut<'a, T>>,
     ) {
         let f = self.rev_grad_grad_functions().set_u0_rgrad_grad;
         let args = self.set_u0_grad_grad_args(yy, yy_t, dyy, dyy_t, data, data_t, ddata, ddata_t);
@@ -1754,24 +1927,24 @@ impl<M: CodegenModule, T: Scalar> Compiler<M, T> {
     #[allow(clippy::too_many_arguments)]
     fn set_u0_grad_grad_args<'a>(
         &self,
-        yy: &'a [T],
-        yy_t: &'a [T],
-        dyy: &'a [T],
-        dyy_t: &'a [T],
-        data: &'a [T],
-        data_t: &'a [T],
-        ddata: &'a [T],
-        ddata_t: &'a [T],
+        yy: impl Into<LaneSlice<'a, T>>,
+        yy_t: impl Into<LaneSliceMut<'a, T>>,
+        dyy: impl Into<LaneSliceMut<'a, T>>,
+        dyy_t: impl Into<LaneSliceMut<'a, T>>,
+        data: impl Into<LaneSliceMut<'a, T>>,
+        data_t: impl Into<LaneSliceMut<'a, T>>,
+        ddata: impl Into<LaneSliceMut<'a, T>>,
+        ddata_t: impl Into<LaneSliceMut<'a, T>>,
     ) -> [LaneArg<'a, T>; 8] {
         [
             self.state(yy, "yy"),
-            self.state(yy_t, "yy_t").mutable(),
-            self.state(dyy, "dyy").mutable(),
-            self.state(dyy_t, "dyy_t").mutable(),
-            self.data(data, "data").mutable(),
-            self.data(data_t, "data_t").mutable(),
-            self.data(ddata, "ddata").mutable(),
-            self.data(ddata_t, "ddata_t").mutable(),
+            self.state_mut(yy_t, "yy_t"),
+            self.state_mut(dyy, "dyy"),
+            self.state_mut(dyy_t, "dyy_t"),
+            self.data_mut(data, "data"),
+            self.data_mut(data_t, "data_t"),
+            self.data_mut(ddata, "ddata"),
+            self.data_mut(ddata_t, "ddata_t"),
         ]
     }
 

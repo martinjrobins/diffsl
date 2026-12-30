@@ -2,7 +2,9 @@ use std::fmt::Debug;
 
 use approx::AbsDiffEq;
 use num_traits::FromPrimitive;
+use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RealType {
     F32,
     F64,

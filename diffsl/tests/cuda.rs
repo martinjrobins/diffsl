@@ -4,8 +4,10 @@
 use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DeviceRepr};
-use diffsl::execution::scalar::Scalar;
-use diffsl::{Compiler, CudaCompiler, DeviceSlice, LlvmModule};
+use diffsl::discretise::DiscreteModel;
+use diffsl::execution::scalar::{RealType, Scalar};
+use diffsl::parser::parse_ds_string;
+use diffsl::{Compiler, CudaCompiler, DeviceSlice, LlvmModule, PtxModule};
 
 /// Several stages (`s` before `F`), libdevice math, per-lane inputs and an output.
 const MODEL: &str = "
@@ -182,6 +184,47 @@ fn cuda_matches_cpu_f64() {
 #[test]
 fn cuda_matches_cpu_f32() {
     check::<f32>();
+}
+
+/// A serialised [PtxModule] loads and runs as the model compiled in this process.
+#[test]
+fn cuda_ptx_roundtrip() {
+    let model = parse_ds_string(MODEL).unwrap();
+    let model = DiscreteModel::build("ptx_roundtrip", &model).unwrap();
+    let ptx = LlvmModule::to_ptx(
+        &model,
+        Default::default(),
+        RealType::F64,
+        "sm_70",
+        Some(MODEL),
+    )
+    .unwrap();
+    let json = serde_json::to_string(&ptx).unwrap();
+    let load = || serde_json::from_str::<PtxModule>(&json).unwrap();
+
+    let device = Device::new();
+    let stream = device.stream.cu_stream();
+    let rhs = |gpu: &CudaCompiler<f64>| {
+        let (n, _, _, nd, _, _, _) = gpu.get_dims();
+        let inputs = device.upload(&[1.5, 2.5]);
+        let data = device.upload(&vec![0.0; nd]);
+        let yy = device.upload(&vec![0.0; n]);
+        let rr = device.upload(&vec![0.0; n]);
+        let (yy_s, data_s) = (device.slice(&yy), device.slice(&data));
+        gpu.set_inputs(device.slice(&inputs), data_s, 0, stream);
+        gpu.set_u0(yy_s, data_s, stream);
+        gpu.rhs(0.5, yy_s, data_s, device.slice(&rr), stream);
+        device.download(&rr)
+    };
+    let loaded = CudaCompiler::<f64>::from_ptx(load(), 0).unwrap();
+    let compiled = CudaCompiler::<f64>::from_discrete_str(MODEL, Default::default(), 0).unwrap();
+    assert_eq!(loaded.get_dims(), compiled.get_dims());
+    let expected = rhs(&compiled);
+    assert!(expected.iter().all(|x| *x != 0.0));
+    assert_close(&rhs(&loaded), &expected, "rhs");
+
+    let err = CudaCompiler::<f32>::from_ptx(load(), 0).err().unwrap();
+    assert!(err.to_string().contains("real type f32, got f64"), "{err}");
 }
 
 #[test]

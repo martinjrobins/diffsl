@@ -97,7 +97,7 @@ impl<T: Scalar> CudaCompiler<T> {
         Self::from_discrete_model(&model, options, ordinal, Some(code))
     }
 
-    /// Compiles `model` for device `ordinal`, at the device's compute capability.
+    /// Compiles `model` and loads it on device `ordinal`.
     #[cfg(feature = "llvm")]
     pub fn from_discrete_model(
         model: &DiscreteModel,
@@ -105,21 +105,13 @@ impl<T: Scalar> CudaCompiler<T> {
         ordinal: usize,
         code: Option<&str>,
     ) -> Result<Self> {
-        let ctx = CudaContext::new(ordinal)?;
-        let (major, minor) = ctx.compute_capability()?;
-        let arch = format!("sm_{major}{minor}");
-        let ptx = LlvmModule::to_ptx(model, options, T::as_real_type(), &arch, code)?;
-        Self::load(ptx, ctx)
+        let ptx = LlvmModule::to_ptx(model, options, T::as_real_type(), code)?;
+        Self::from_ptx(ptx, ordinal)
     }
 
-    /// Loads a compiled model on device `ordinal`, whose compute capability must be at least the
-    /// `arch` of `LlvmModule::to_ptx`. Fails if the model does not have the real type `T`. Does not
-    /// need the `llvm` feature.
+    /// Loads a compiled model on device `ordinal`. Fails if the model does not have the real type
+    /// `T`. Does not need the `llvm` feature.
     pub fn from_ptx(ptx: PtxModule, ordinal: usize) -> Result<Self> {
-        Self::load(ptx, CudaContext::new(ordinal)?)
-    }
-
-    fn load(ptx: PtxModule, ctx: Arc<CudaContext>) -> Result<Self> {
         if ptx.real_type != T::as_real_type() {
             return Err(anyhow!(
                 "Expected a model with real type {}, got {}",
@@ -127,6 +119,7 @@ impl<T: Scalar> CudaCompiler<T> {
                 ptx.real_type.as_str()
             ));
         }
+        let ctx = CudaContext::new(ordinal)?;
         let module = ctx.load_module(Ptx::from_src(ptx.ptx))?;
         let kernels = KERNEL_FUNCTIONS
             .iter()

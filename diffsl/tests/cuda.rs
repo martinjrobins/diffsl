@@ -191,14 +191,7 @@ fn cuda_matches_cpu_f32() {
 fn cuda_ptx_roundtrip() {
     let model = parse_ds_string(MODEL).unwrap();
     let model = DiscreteModel::build("ptx_roundtrip", &model).unwrap();
-    let ptx = LlvmModule::to_ptx(
-        &model,
-        Default::default(),
-        RealType::F64,
-        "sm_70",
-        Some(MODEL),
-    )
-    .unwrap();
+    let ptx = LlvmModule::to_ptx(&model, Default::default(), RealType::F64, Some(MODEL)).unwrap();
     let json = serde_json::to_string(&ptx).unwrap();
     let load = || serde_json::from_str::<PtxModule>(&json).unwrap();
 

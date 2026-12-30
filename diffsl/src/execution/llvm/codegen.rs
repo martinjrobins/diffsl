@@ -1933,8 +1933,7 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
     fn insert_constants(&mut self, model: &DiscreteModel) {
-        if let Some(constants) = self.globals.constants.as_ref() {
-            self.insert_param("constants", constants.as_pointer_value());
+        if self.globals.constants.is_some() {
             for tensor in model.constant_defns() {
                 self.insert_tensor(tensor, true);
             }
@@ -2071,8 +2070,11 @@ impl<'ctx> CodeGen<'ctx> {
         }
     }
     fn insert_tensor(&mut self, tensor: &Tensor, is_constant: bool) {
-        let var_name = if is_constant { "constants" } else { "data" };
-        let ptr = *self.variables.get(var_name).unwrap();
+        let ptr = if is_constant {
+            self.constants_ptr()
+        } else {
+            *self.get_param("data")
+        };
         let mut data_index = self.layout.get_data_index(tensor.name()).unwrap();
         let i = self
             .context
@@ -2107,6 +2109,12 @@ impl<'ctx> CodeGen<'ctx> {
             data_index += blk.nnz();
         }
     }
+
+    /// Not in `variables`, because a tensor of the model can have the name `constants`.
+    fn constants_ptr(&self) -> PointerValue<'ctx> {
+        self.globals.constants.unwrap().as_pointer_value()
+    }
+
     fn get_param(&self, name: &str) -> &PointerValue<'ctx> {
         self.variables.get(name).unwrap()
     }
@@ -3608,7 +3616,7 @@ impl<'ctx> CodeGen<'ctx> {
             let function = self
                 .get_function("interp1d_index")
                 .ok_or_else(|| anyhow!("interp1d_index not compiled"))?;
-            let ptr = *self.get_param("constants");
+            let ptr = self.constants_ptr();
             let x_off = self.int_type.const_int(x_offset as u64, false);
             let n_val = self.int_type.const_int(n as u64, false);
             let k = self

@@ -156,7 +156,9 @@ impl<'s> DiscreteModel<'s> {
             "states",
             "inputs",
             "outputs",
-            "hass_mass",
+            "has_mass",
+            "indices",
+            "model_index",
         ];
         if reserved_names.contains(&array.name()) {
             let span = env.current_span().to_owned();
@@ -1718,6 +1720,8 @@ mod tests {
     tensor_fail_tests!(
         error_scalar: "r {1, 2}" errors ["cannot have more than one element in a scalar",],
         error_reserved_name_n: "N { 1 }" errors ["N is a reserved name",],
+        error_reserved_name_indices: "indices_i { 1, 2 }" errors ["indices is a reserved name",],
+        error_reserved_name_block: "r_i { indices = 1, 2 }" errors ["indices is a reserved name",],
         error_cannot_find: "r { k }" errors ["cannot find variable k",],
         error_different_shape: "a_i { 1, 2 } b_i { 1, 2, 3 } c_i { a_i + b_i }" errors ["cannot broadcast shapes: [2], [3]",],
         too_many_indices: "A_i { 1, 2 } B_i { (0:2): A_ij }" errors ["too many permutation indices",],
@@ -2015,6 +2019,53 @@ mod tests {
         tsi_concat: "F_i { (0): u_i[0], (1): p_i[0] }" expect vec![(0,0)] ; vec![(1,0)],
         tsi_concat2: "a_ij { (0,0): u_i[0], (1,1): p_i[0] } F_i { a_ij }" expect vec![(0,0)] ; vec![(1,0)],
         tsi_expr: "a_i { y = u_i[0], z = u_i[1] } b_i { r = p_i[0], k = p_i[1] } F_i { (r * y) * (1 - y / k), (2 * y) - z }" expect vec![(0,0), (1,0), (1,1)] ; vec![(0,0), (0,1)],
+    }
+
+    // a broadcast of a scalar to a matrix, `s` depends on state 0 and `q` on input 1. Each row of the
+    // matrix with a nonzero depends on both
+    tensor_state_input_dep_test! {
+        tsi_scalar_mul_diag: "s { u_i[0] } q { p_i[1] } c_i { 1, 2 } A_ij { (0..2, 0..2): 1 } B_ij { s * q * A_ij } F_i { B_ij * c_j }" expect vec![(0,0), (1,0)] ; vec![(0,1), (1,1)],
+        tsi_scalar_mul_diag2: "s { u_i[0] } q { p_i[1] } c_i { 1, 2 } A_ij { (0..2, 0..2): 1 } F_i { s * q * A_ij * c_j }" expect vec![(0,0), (1,0)] ; vec![(0,1), (1,1)],
+        tsi_scalar_mul_diag3: "s { u_i[0] } q { p_i[1] } c_i { 1, 2 } A_ij { (0..2, 0..2): 1 } F_i { (A_ij * s * q) * u_j }" expect vec![(0,0), (1,0), (1,1)] ; vec![(0,1), (1,1)],
+        tsi_scalar_div_diag: "s { u_i[0] } q { p_i[1] } c_i { 1, 2 } A_ij { (0..2, 0..2): 1 } F_i { A_ij / s / q * c_j }" expect vec![(0,0), (1,0)] ; vec![(0,1), (1,1)],
+        tsi_scalar_mul_sparse: "s { u_i[0] } q { p_i[1] } c_i { 1, 2 } A_ij { (0, 0): 1, (0, 1): 1, (1, 1): 1 } B_ij { s * q * A_ij } F_i { B_ij * c_j }" expect vec![(0,0), (1,0)] ; vec![(0,1), (1,1)],
+        tsi_scalar_mul_sparse2: "s { u_i[0] } q { p_i[1] } c_i { 1, 2 } A_ij { (0, 0): 1, (0, 1): 1, (1, 1): 1 } F_i { s * q * A_ij * u_j }" expect vec![(0,0), (0,1), (1,0), (1,1)] ; vec![(0,1), (1,1)],
+        tsi_scalar_mul_sparse_zero_col: "s { u_i[0] } q { p_i[1] } c_i { 1, 2 } A_ij { (0, 1): 1, (1, 1): 1 } F_i { s * q * A_ij * c_j }" expect vec![(0,0), (1,0)] ; vec![(0,1), (1,1)],
+        tsi_scalar_mul_sparse_zero_col2: "s { u_i[0] } q { p_i[1] } c_i { 1, 2 } A_ij { (0, 1): 1, (1, 1): 1 } F_i { s * q * A_ij * u_j }" expect vec![(0,0), (0,1), (1,0), (1,1)] ; vec![(0,1), (1,1)],
+        tsi_scalar_mul_sparse_zero_row: "s { u_i[0] } q { p_i[1] } c_i { 1, 2 } A_ij { (1, 1): 1 } z_i { (0:2): 0 } F_i { s * q * A_ij * c_j + z_i }" expect vec![(1,0)] ; vec![(1,1)],
+        tsi_scalar_add_dense_mul_diag: "s { u_i[0] } q { p_i[1] } c_i { 1, 2 } A_ij { (0..2, 0..2): 1 } D_ij { (0:2, 0:2): 1 } B_ij { s + q + D_ij } F_i { A_ij * B_ij * c_j }" expect vec![(0,0), (1,0)] ; vec![(0,1), (1,1)],
+        tsi_scalar_mul_dense: "s { u_i[0] } q { p_i[1] } c_i { 1, 2 } D_ij { (0:2, 0:2): 1 } F_i { s * q * D_ij * c_j }" expect vec![(0,0), (1,0)] ; vec![(0,1), (1,1)],
+        tsi_scalar_mul_dense2: "s { u_i[0] } q { p_i[1] } D_ij { (0:2, 0:2): 1 } F_i { s * q * D_ij * u_j }" expect vec![(0,0), (0,1), (1,0), (1,1)] ; vec![(0,1), (1,1)],
+        tsi_scalar_mul_vec_to_scalar: "s { u_i[0] } q { p_i[1] } c_i { 1, 2 } r { s * q * c_i } F_i { r, 1 }" expect vec![(0,0)] ; vec![(0,1)],
+        tsi_dense_mul_add_diag_mul: "s { u_i[0] } c_i { 1, 2 } A_ij { (0..2, 0..2): 1 } D_ij { (0:2, 0:2): 1 } F_i { s * D_ij * c_j + A_ij * u_j * p_j }" expect vec![(0,0), (1,0), (1,1)] ; vec![(0,0), (1,1)],
+        tsi_dense_add_mul_diag: "s { u_i[0] } A_ij { (0..2, 0..2): 1 } D_ij { (0:2, 0:2): 1 } F_i { (s * D_ij + u_j + p_j) * A_ij }" expect vec![(0,0), (1,0), (1,1)] ; vec![(0,0), (1,1)],
+        tsi_dense_mul_nested_diag: "q { p_i[1] } c_i { 1, 2 } A_ij { (0..2, 0..2): 1 } D_ij { (0:2, 0:2): 1 } F_i { c_j * (D_ij * u_j * (q + A_ij * p_j)) }" expect vec![(0,0), (0,1), (1,0), (1,1)] ; vec![(0,0), (0,1), (1,1)],
+        tsi_row_vec_mul_sparse: "c_i { 1, 2 } A_ij { (0, 0): 1, (0, 1): 1, (1, 1): 1 } F_i { u_i * p_i * A_ij * c_j }" expect vec![(0,0), (1,1)] ; vec![(0,0), (1,1)],
+        tsi_col_vec_mul_sparse: "c_i { 1, 2 } A_ij { (0, 0): 1, (0, 1): 1, (1, 1): 1 } F_i { u_j * p_j * A_ij * c_j }" expect vec![(0,0), (0,1), (1,1)] ; vec![(0,0), (0,1), (1,1)],
+    }
+
+    /// One dependency for each row and state, not for each element of `D_ij` and state.
+    #[test]
+    fn dense_contraction_merges_deps() {
+        let n = 10;
+        let all: Vec<_> = (0..n).flat_map(|i| (0..n).map(move |j| (i, j))).collect();
+        for expr in ["s * D_ij * u_j", "D_ij * interp1d(xs_k, ys_k, u_j)"] {
+            let text = format!(
+                "
+                D_ij {{ (0:{n}, 0:{n}): 1 }}
+                xs_i {{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 }}
+                u_i {{ (0:{n}): y = 1 }}
+                s {{ u_i * u_i }}
+                ys_i {{ 2 * u_i }}
+                F_i {{ {expr} }}
+            "
+            );
+            let model = parse_ds_string(&text).unwrap();
+            let mut discrete_model = DiscreteModel::build("$name", &model).unwrap();
+            let expr_layout = discrete_model.rhs().elmts()[0].expr_layout();
+            assert_eq!(expr_layout.state_dependencies().len(), n * n, "{expr}");
+            assert_eq!(discrete_model.take_rhs_state_deps(), all, "{expr}");
+        }
     }
 
     #[test]

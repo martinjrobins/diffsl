@@ -327,10 +327,12 @@ impl Env {
         right: &Ast<'s>,
         op: &ast::Binop,
         indices: &Vec<char>,
+        contracted: Option<usize>,
     ) -> Option<Layout> {
-        let left_layout = self.get_layout(left, indices)?;
-        let right_layout = self.get_layout(right, indices)?;
-        match Layout::broadcast(vec![left_layout, right_layout], Some(op.op)) {
+        let left_layout = self.get_layout_contracted(left, indices, contracted)?;
+        let right_layout = self.get_layout_contracted(right, indices, contracted)?;
+        match Layout::broadcast_contracted(vec![left_layout, right_layout], Some(op.op), contracted)
+        {
             Ok(layout) => Some(layout),
             Err(e) => {
                 self.errs.push(ValidationError::new(
@@ -523,16 +525,17 @@ impl Env {
         call: &ast::Call,
         ast: &Ast,
         indices: &Vec<char>,
+        contracted: Option<usize>,
     ) -> Option<Layout> {
         if call.fn_name == "interp1d" {
-            return self.get_layout_interp1d(call, ast, indices);
+            return self.get_layout_interp1d(call, ast, indices, contracted);
         }
         let layouts = call
             .args
             .iter()
-            .map(|c| self.get_layout(c, indices))
+            .map(|c| self.get_layout_contracted(c, indices, contracted))
             .collect::<Option<Vec<Layout>>>()?;
-        match Layout::broadcast(layouts, None) {
+        match Layout::broadcast_contracted(layouts, None, contracted) {
             Ok(layout) => Some(layout),
             Err(e) => {
                 self.errs
@@ -547,6 +550,7 @@ impl Env {
         call: &ast::Call,
         ast: &Ast,
         indices: &Vec<char>,
+        contracted: Option<usize>,
     ) -> Option<Layout> {
         if call.args.len() != 3 {
             self.errs.push(ValidationError::new(
@@ -623,21 +627,56 @@ impl Env {
             return None;
         }
 
-        let mut q_layout = self.get_layout(&call.args[2], indices)?;
+        let mut q_layout = self.get_layout_contracted(&call.args[2], indices, contracted)?;
         q_layout.to_dense();
         q_layout.add_table_deps(&y_layout);
         Some(q_layout)
     }
 
+    fn has_only_dense_tensors(&self, ast: &Ast) -> bool {
+        ast.get_dependents()
+            .iter()
+            .all(|name| self.get(name).is_none_or(|var| var.layout().is_dense()))
+    }
+
     pub fn get_layout(&mut self, ast: &Ast, indices: &Vec<char>) -> Option<Layout> {
+        self.get_layout_contracted(ast, indices, None)
+    }
+
+    /// The same as [Self::get_layout], for an expression that is then contracted along the axis
+    /// `contracted`. The dependencies are merged along this axis where possible, so that a dense
+    /// matrix does not need them for each element.
+    fn get_layout_contracted(
+        &mut self,
+        ast: &Ast,
+        indices: &Vec<char>,
+        contracted: Option<usize>,
+    ) -> Option<Layout> {
         let layout = match &ast.kind {
-            AstKind::Assignment(a) => self.get_layout(a.expr.as_ref(), indices),
-            AstKind::Binop(binop) => {
-                self.get_layout_binary_op(binop.left.as_ref(), binop.right.as_ref(), binop, indices)
+            AstKind::Assignment(a) => {
+                self.get_layout_contracted(a.expr.as_ref(), indices, contracted)
             }
-            AstKind::Monop(monop) => self.get_layout(monop.child.as_ref(), indices),
-            AstKind::Call(call) => self.get_layout_call(call, ast, indices),
-            AstKind::CallArg(arg) => self.get_layout(arg.expression.as_ref(), indices),
+            AstKind::Binop(binop) => {
+                // the zeros of a sparse operand remove dependencies of the other operand of a
+                // product, so these cannot be merged before
+                let is_product = matches!(binop.op, '*' | '/');
+                let contracted =
+                    contracted.filter(|_| !is_product || self.has_only_dense_tensors(ast));
+                self.get_layout_binary_op(
+                    binop.left.as_ref(),
+                    binop.right.as_ref(),
+                    binop,
+                    indices,
+                    contracted,
+                )
+            }
+            AstKind::Monop(monop) => {
+                self.get_layout_contracted(monop.child.as_ref(), indices, contracted)
+            }
+            AstKind::Call(call) => self.get_layout_call(call, ast, indices, contracted),
+            AstKind::CallArg(arg) => {
+                self.get_layout_contracted(arg.expression.as_ref(), indices, contracted)
+            }
             AstKind::SparseImport(import) => {
                 self.errs.push(ValidationError::new(
                     format!(
@@ -702,7 +741,9 @@ impl Env {
             "calculating expr layout for tensor element with expr: {}",
             elmt.expr
         );
-        let expr_layout = self.get_layout(elmt.expr.as_ref(), &new_indices)?;
+        let contracted = (new_indices.len() > indices.len()).then(|| new_indices.len() - 1);
+        let expr_layout =
+            self.get_layout_contracted(elmt.expr.as_ref(), &new_indices, contracted)?;
 
         // broadcast the expression layout to the tensor rank
         // (tensor rank given by the number of indices)

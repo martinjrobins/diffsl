@@ -313,6 +313,7 @@ generate_tests!(test_interp1d_autodiff_input_nonuniform);
 generate_tests!(test_interp1d_autodiff_state);
 generate_tests!(test_interp1d_autodiff_segments);
 generate_tests!(test_interp1d_debug);
+generate_tests!(test_interp1d_tensor_named_constants);
 
 #[allow(clippy::too_many_arguments)]
 fn run_interp1d_autodiff<C: Backend<T>, T: Scalar + RelativeEq>(
@@ -460,6 +461,30 @@ fn test_interp1d_autodiff_input_nonuniform<C: Backend<T>, T: Scalar + RelativeEq
             ys_i { 0.0, 6.0, 20.0, 40.0 }
             u_i { z = 1 }
             F_i { z }
+            out { z }
+            r { interp1d(xs_i, ys_i, p) }
+        ",
+        7.0,
+        0.0,
+        14.0,
+        2.0,
+        0.0,
+        true,
+        true,
+    );
+}
+
+/// A tensor with the name `constants` does not hide the constants of the model
+#[allow(dead_code)]
+fn test_interp1d_tensor_named_constants<C: Backend<T>, T: Scalar + RelativeEq>() {
+    run_interp1d_autodiff::<C, T>(
+        "
+            in { p = 7 }
+            xs_i { 0.0, 3.0, 10.0, 20.0 }
+            constants { 2 }
+            ys_i { 0.0, 6.0, 20.0, 40.0 }
+            u_i { z = 1 }
+            F_i { constants * z }
             out { z }
             r { interp1d(xs_i, ys_i, p) }
         ",

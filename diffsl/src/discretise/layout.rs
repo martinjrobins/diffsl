@@ -432,6 +432,22 @@ impl Layout {
 
     // create a new layout by broadcasting a list of layouts
     pub fn broadcast(layouts: Vec<Layout>, op: Option<char>) -> Result<Layout> {
+        Self::broadcast_contracted(layouts, op, None)
+    }
+
+    /// The same as [Self::broadcast], but merges the dependencies along the axis `contracted`.
+    /// The operands of a product must then be dense.
+    pub(crate) fn broadcast_contracted(
+        mut layouts: Vec<Layout>,
+        op: Option<char>,
+        contracted: Option<usize>,
+    ) -> Result<Layout> {
+        if let Some(axis) = contracted {
+            for layout in &mut layouts {
+                layout.merge_deps_on_axis(axis);
+            }
+        }
+
         // the shapes of the layouts must be broadcastable
         let shapes = layouts.iter().map(|x| &x.shape).collect::<Vec<_>>();
         let shape = match broadcast_shapes(&shapes[..]) {
@@ -453,13 +469,13 @@ impl Layout {
 
         let mut broadcasted_layouts: Vec<Layout> = match &layouts[..] {
             // the dependencies of a product are only at the nonzeros of both operands
-            [left, right] if is_multiply_or_divide => vec![
+            [left, right] if is_multiply_or_divide && contracted.is_none() => vec![
                 left.broadcast_to_shape_of_product(&shape, right),
                 right.broadcast_to_shape_of_product(&shape, left),
             ],
             _ => layouts
                 .iter()
-                .map(|l| l.broadcast_to_shape(&shape))
+                .map(|l| l.broadcast_to_shape_at(&shape, None, contracted))
                 .collect(),
         };
 
@@ -544,6 +560,20 @@ impl Layout {
     }
     pub fn is_scalar(&self) -> bool {
         self.rank() == 0
+    }
+
+    /// Moves the dependencies along `axis` to its first element.
+    fn merge_deps_on_axis(&mut self, axis: usize) {
+        if axis >= self.rank() {
+            return;
+        }
+        let (state_deps, input_deps) = self.remap_self_dependencies(|index| {
+            let mut index = index.clone();
+            index[axis] = 0;
+            vec![index]
+        });
+        self.state_deps = state_deps;
+        self.input_deps = input_deps;
     }
 
     /// Every element of this dense layout depends on all the dependencies of `table`.
@@ -1172,7 +1202,7 @@ impl Layout {
     /// if we are decreasing the rank, then we can only remove dense axes
     /// if any axis is being broadcasted, then it must be size 1 in the original layout
     pub fn broadcast_to_shape(&self, shape: &Shape) -> Self {
-        self.broadcast_to_shape_at(shape, None)
+        self.broadcast_to_shape_at(shape, None, None)
     }
 
     /// The same as [Self::broadcast_to_shape], for an operand of a product with `other`. This does
@@ -1190,7 +1220,7 @@ impl Layout {
             return self.broadcast_to_shape(shape);
         }
         if other.is_sparse() && other.shape == *shape {
-            return self.broadcast_to_shape_at(shape, Some(&other.indices));
+            return self.broadcast_to_shape_at(shape, Some(&other.indices), None);
         }
         let other = Layout {
             indices: other.indices.clone(),
@@ -1203,7 +1233,7 @@ impl Layout {
         }
         .broadcast_to_shape(shape);
         let nonzeros: Vec<Index> = other.indices().collect();
-        self.broadcast_to_shape_at(shape, Some(&nonzeros))
+        self.broadcast_to_shape_at(shape, Some(&nonzeros), None)
     }
 
     /// True if a broadcast to `shape` repeats this layout along `axis`
@@ -1212,8 +1242,14 @@ impl Layout {
     }
 
     /// Broadcasts to `shape`. If `nonzeros` is given, then the broadcast dependencies are only
-    /// at these indices, and there must be at least one broadcast axis.
-    fn broadcast_to_shape_at(&self, shape: &Shape, nonzeros: Option<&[Index]>) -> Self {
+    /// at these indices, and there must be at least one broadcast axis. If not, then they are not
+    /// repeated along the axis `contracted`.
+    fn broadcast_to_shape_at(
+        &self,
+        shape: &Shape,
+        nonzeros: Option<&[Index]>,
+        contracted: Option<usize>,
+    ) -> Self {
         for i in 0..min(self.rank(), shape.len()) {
             if self.shape[i] != shape[i] && self.shape[i] != 1 {
                 panic!(
@@ -1252,22 +1288,17 @@ impl Layout {
         // sort the indices in standard ordering
         indices.sort_by(Self::cmp_index);
 
-        // for each broadcast axis, the positions of the nonzeros on each line along this axis. The
-        // key is the position in `shape` of the start of the line
-        let lines = nonzeros.map(|nonzeros| {
-            broadcast_axes
-                .iter()
-                .map(|&axis| {
-                    let stride: usize = shape.iter().skip(axis + 1).product();
-                    let mut lines: HashMap<usize, Vec<i64>> = HashMap::new();
-                    for index in nonzeros {
-                        let j = index[axis];
-                        let start = Self::ravel_index(index, shape) - j as usize * stride;
-                        lines.entry(start).or_default().push(j);
-                    }
-                    lines
-                })
-                .collect::<Vec<_>>()
+        // the nonzeros that each index broadcasts to, the key has zeros at the broadcast axes
+        let broadcast_nonzeros = nonzeros.map(|nonzeros| {
+            let mut map: HashMap<Index, Vec<Index>> = HashMap::new();
+            for index in nonzeros {
+                let mut base_idx = index.clone();
+                for &axis in &broadcast_axes {
+                    base_idx[axis] = 0;
+                }
+                map.entry(base_idx).or_default().push(index.clone());
+            }
+            map
         });
 
         // any layout needs to adjust its dependencies due to broadcasting
@@ -1279,25 +1310,21 @@ impl Layout {
                     base_idx[i] = *v;
                 }
             }
-            if let Some(lines) = &lines {
-                let start = Self::ravel_index(&base_idx, shape);
-                let mut new_indices = Vec::new();
-                for (lines, &axis) in zip(lines, &broadcast_axes) {
-                    for &j in lines.get(&start).into_iter().flatten() {
-                        let mut new_bi = base_idx.clone();
-                        new_bi[axis] = j;
-                        new_indices.push(new_bi);
-                    }
-                }
-                return new_indices;
+            if let Some(map) = &broadcast_nonzeros {
+                return map.get(&base_idx).cloned().unwrap_or_default();
             }
-            let mut new_broadcast_indices = vec![base_idx.clone()];
-            for &axis in broadcast_axes.iter() {
-                for j in 0..shape[axis] {
-                    let mut new_bi = base_idx.clone();
-                    new_bi[axis] = i64::try_from(j).unwrap();
-                    new_broadcast_indices.push(new_bi);
-                }
+            let mut new_broadcast_indices = vec![base_idx];
+            for &axis in broadcast_axes.iter().filter(|&&a| Some(a) != contracted) {
+                new_broadcast_indices = new_broadcast_indices
+                    .iter()
+                    .flat_map(|index| {
+                        (0..shape[axis]).map(move |j| {
+                            let mut new_bi = index.clone();
+                            new_bi[axis] = j as i64;
+                            new_bi
+                        })
+                    })
+                    .collect();
             }
             new_broadcast_indices
         });
